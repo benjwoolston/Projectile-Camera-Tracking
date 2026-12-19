@@ -18,22 +18,18 @@ Camera 1 ─┘                                      └─ Camera 1 view
                                                      index.html
 ```
 
-### 1. The Mac starts the cameras
+### The Mac starts the cameras
 
-The entry point is [main.py](main.py). When you run it, `ssh_command()` reads [cameras.py](cameras.py) and sends the code to the Pi over SSH. 
+[main.py](main.py) sends [cameras.py](cameras.py) to the Pi over SSH. The Pi runs the script for the duration of the viewing session.
 
-### 2. The Pi streams both views
+### The Pi streams both views
 
-[cameras.py](cameras.py) rotates both views 180° because the cameras are mounted upside down. It labels each image with its camera number and size so both feeds can share one SSH connection.
+The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 120 fps** per camera.
 
-### 3. The browser displays the latest images
+To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi releases the full-resolution frames without saving or transmitting them.
 
-[main.py](main.py) keeps the newest image from each camera and serves [index.html](index.html) on the Mac. Each camera requests **1536 × 864 at 120 fps**. The page shows the rate the Mac actually receives. Matching rates don’t guarantee that both cameras captured the same moment.
+### The browser displays the latest images
 
-The browser opens when the first image arrives. 
+[main.py](main.py) keeps the latest image from each camera and serves [index.html](index.html) on the Mac. The page displays both feeds side by side, along with the sensor and received frame rates, data throughput and estimated skipped frames. Matching frame rates alone don’t establish that the cameras captured the same moment.
 
-Closing the tab alone leaves the cameras running.
-
-## Test without a Pi
-
-Run `/usr/bin/python3 -m unittest discover -s tests -v` from the project folder to check the camera settings and simulated video streams.
+The viewer has shared exposure and gain controls. In automatic mode, each camera adjusts to the light independently. In manual mode, both receive the same settings. Focus stays fixed, and white balance is automatic by default.

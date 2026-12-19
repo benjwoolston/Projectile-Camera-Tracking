@@ -1,55 +1,72 @@
-"""Fed to python3 on the Pi over SSH. No arguments. Writes a stream of JPEGs to stdout, each preceded by a header with the camera ID and byte count."""
+"""Capture two manual camera feeds on the Pi and send them over SSH."""
 
+import json
 import os
 import select
-import shutil
 import signal
 import struct
-import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 
-# One SSH connection carries both streams. Each JPEG starts with this header.
-FRAME_HEADER = struct.Struct("!BI")  # camera number, JPEG length in bytes
-STREAM_SIGNATURE = b"BENCAM01"
+# Each JPEG travels with the actual settings from the same camera request.
+# Camera ID, JPEG bytes, sensor time (ns), frame duration (µs), exposure (µs), focus (D), analogue gain, red and blue gains.
+FRAME_HEADER = struct.Struct("!BIQIIffff")
+STREAM_SIGNATURE = b"BENCAM04"
 WIDTH, HEIGHT = 1536, 864
+PREVIEW_SIZE = (768, 432)
 FPS = 120
 
-
-def preview_command(executable, camera_id):
-    """Build the Pi capture command for one camera with 180° rotation."""
-    command = [executable, "--camera", str(camera_id), "-n", "-t", "0"]
-    command += ["--hflip", "--vflip"]  # Rotate both cameras 180°.
-    command += ["--width", str(WIDTH), "--height", str(HEIGHT)]
-    command += ["--framerate", str(FPS), "--mode", f"{WIDTH}:{HEIGHT}:10:P"]
-    command += ["--codec", "mjpeg", "--quality", "65"]
-    command += ["--denoise", "off", "--buffer-count", "8"]
-    return command + ["-o", "-"]
-
-
-# Linux camera workers must release the sensor even on abrupt SSH loss.
-# Set the parent-death signal in a fresh interpreter, outside the threaded parent.
-def worker_command(argv):
-    """On Linux, arrange for the camera process to exit if its parent dies."""
-    if not sys.platform.startswith("linux"):
-        return argv
-    guard = """
-import ctypes, os, signal, sys
-parent = int(sys.argv[1])
-libc = ctypes.CDLL(None, use_errno=True)
-if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
-    raise OSError(ctypes.get_errno(), 'Cannot set camera process cleanup')
-if os.getppid() != parent:
-    sys.exit(1)
-os.execv(sys.argv[2], sys.argv[2:])
-"""
-    return [sys.executable, "-c", guard, str(os.getpid()), *argv]
-
+# Starting values for this rig. Tune focus separately for cameras 0 and 1.
+FOCUS = (0.5, 0.5)
+EXPOSURE_US = 5000
+GAIN = 5.0
+COLOUR_GAINS = None  # Automatic unless a fixed (red, blue) pair is supplied.
 
 output_lock = threading.Lock()
 stop_requested = threading.Event()
-camera_ready = [threading.Event(), threading.Event()]
+
+
+def exposure_controls(auto, exposure, gain):
+    """Translate the shared sliders to Picamera2 controls without changing colour or focus."""
+    if type(auto) is not bool or type(exposure) is not int or type(gain) not in (int, float):
+        raise ValueError("Invalid camera settings")
+    if not 100 <= exposure <= 8000 or not 1 <= gain <= 16:
+        raise ValueError("Camera settings out of range")
+    if auto:
+        return {"AeEnable": True}
+    return {"AeEnable": False, "ExposureTime": exposure, "AnalogueGain": float(gain)}
+
+
+def camera_controls(camera_id, manual_focus, auto_exposure=False):
+    """Set white balance independently of exposure and keep focus fixed."""
+    settings = {
+        "FrameRate": FPS,
+        "AfMode": manual_focus,
+        "LensPosition": FOCUS[camera_id],
+        **exposure_controls(auto_exposure, EXPOSURE_US, GAIN),
+        "AwbEnable": COLOUR_GAINS is None,
+    }
+    if COLOUR_GAINS is not None:
+        settings["ColourGains"] = COLOUR_GAINS
+    return settings
+
+
+def configure(camera, camera_id, auto_exposure=False):
+    """Rotate the upside-down mounts and select the same sensor crop on both cameras."""
+    from libcamera import Transform, controls
+
+    config = camera.create_video_configuration(
+        main={"size": (WIDTH, HEIGHT), "format": "RGB888"},
+        lores={"size": PREVIEW_SIZE, "format": "RGB888"},
+        sensor={"output_size": (WIDTH, HEIGHT), "bit_depth": 10},
+        transform=Transform(hflip=1, vflip=1),
+        controls=camera_controls(camera_id, controls.AfModeEnum.Manual, auto_exposure),
+        buffer_count=8,
+        queue=True,  # Pick up the latest buffered frame after JPEG encoding.
+    )
+    camera.configure(config)
 
 
 def send_packet(data):
@@ -72,103 +89,84 @@ def send_packet(data):
                     continue
 
 
-def jpeg_frames(pipe):
-    """Yield complete JPEGs even when a read splits a frame or contains several."""
-    buffer = bytearray()
-    while not stop_requested.is_set():
-        block = os.read(pipe.fileno(), 65536)
-        if not block:
-            return
-        buffer.extend(block)
-        while True:
-            jpeg_start = buffer.find(b"\xff\xd8")
-            if jpeg_start < 0:
-                del buffer[:-1]  # A marker might straddle two reads.
-                break
-            jpeg_end = buffer.find(b"\xff\xd9", jpeg_start + 2)
-            if jpeg_end < 0:
-                if len(buffer) > 8_000_000:
-                    raise ValueError("Oversized MJPEG frame")
-                break
-            yield buffer[jpeg_start : jpeg_end + 2]
-            del buffer[: jpeg_end + 2]
+def frame_header(camera_id, size, metadata):
+    """Preserve missing readbacks as unavailable instead of reporting requested values."""
+    red, blue = metadata.get("ColourGains", (-1, -1))
+    return FRAME_HEADER.pack(
+        camera_id, size, metadata.get("SensorTimestamp", 0),
+        metadata.get("FrameDuration", 0), metadata.get("ExposureTime", 0),
+        metadata.get("LensPosition", -1), metadata.get("AnalogueGain", -1),
+        red, blue,
+    )
 
 
-def forward_jpegs(camera_id, camera_process):
-    """Label each JPEG with its camera ID and byte count before sending it over SSH."""
+def forward_frames(camera, camera_id):
+    """Copy each image and its metadata before returning the buffer to Picamera2."""
+
     try:
-        for frame in jpeg_frames(camera_process.stdout):
-            camera_ready[camera_id].set()
-            send_packet(FRAME_HEADER.pack(camera_id, len(frame)) + frame)
-    except OSError:
-        stop_requested.set()
+        from simplejpeg import encode_jpeg
+
+        while not stop_requested.is_set():
+            request = camera.capture_request()
+            try:
+                metadata = request.get_metadata()
+                image = request.make_array("lores")
+            finally:
+                request.release()
+            # Picamera2 RGB888 uses BGR byte order. Compress only for transport.
+            jpeg = encode_jpeg(image, quality=65, colorspace="BGR")
+            send_packet(frame_header(camera_id, len(jpeg), metadata) + jpeg)
     finally:
-        if not stop_requested.is_set():
-            print(
-                "Camera",
-                camera_id,
-                "stopped. Check its ribbon, detection and whether it is in use.",
-                file=sys.stderr,
-            )
+        stop_requested.set()
 
 
-def start_camera(executable, camera_id):
-    """Launch one camera and start a thread to forward its video. Return the process."""
-    command = preview_command(executable, camera_id)
-    camera_process = subprocess.Popen(
-        worker_command(command),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        bufsize=0,
-    )
-    thread = threading.Thread(
-        target=forward_jpegs, args=(camera_id, camera_process), daemon=True
-    )
-    thread.start()
-    return camera_process
+def listen_for_controls(cameras):
+    """Read newline-delimited settings from SSH until the Mac disconnects."""
+    pending = b""
+    while not stop_requested.is_set():
+        readable, _, _ = select.select([sys.stdin], [], [], 0.25)
+        if not readable:
+            continue
+        chunk = os.read(sys.stdin.fileno(), 4096)
+        if not chunk:
+            return
+        pending += chunk
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            settings = exposure_controls(**json.loads(line))
+            for camera in cameras:
+                camera.set_controls(settings)
 
 
-def stop_cameras(camera_processes):
-    """Stop forwarding frames and force any unresponsive camera processes to exit."""
-    stop_requested.set()
-    for camera_process in camera_processes:
-        if camera_process.poll() is None:
-            camera_process.terminate()
-    for camera_process in camera_processes:
-        try:
-            camera_process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            camera_process.kill()
-            camera_process.wait()
+def stream(auto_exposure=False):
+    """Run one preview worker per camera and close both cameras when SSH disconnects."""
+    from picamera2 import Picamera2
 
-
-def stream():
-    """Start the cameras in sequence and release them when the SSH session ends."""
-    executable = shutil.which("rpicam-vid") or shutil.which("libcamera-vid")
-    if not executable:
-        sys.exit(
-            "Pi camera software missing. On the Pi run sudo apt install rpicam-apps"
-        )
-    camera_processes = []
     os.set_blocking(sys.stdout.fileno(), False)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop_requested.set())
-    try:
-        send_packet(STREAM_SIGNATURE)
-        first_camera = start_camera(executable, 0)
-        camera_processes.append(first_camera)
-        # Give the first pipeline up to five seconds to finish configuring.
-        for _ in range(50):
-            if camera_ready[0].wait(0.1) or first_camera.poll() is not None or stop_requested.is_set():
-                break
-        if not stop_requested.wait(0.5):
-            camera_processes.append(start_camera(executable, 1))
 
-        while not stop_requested.wait(0.25):
-            if all(camera_process.poll() is not None for camera_process in camera_processes):
-                break
-            readable, _, _ = select.select([sys.stdin], [], [], 0)
-            if readable and not os.read(sys.stdin.fileno(), 16):
-                break  # The Mac closed the session.
-    finally:
-        stop_cameras(camera_processes)
+    with ExitStack() as cleanup:
+        cameras = []
+        for camera_id in (0, 1):
+            camera = Picamera2(camera_id)
+            cleanup.callback(camera.close)
+            cameras.append(camera)
+        for camera_id, camera in enumerate(cameras):
+            configure(camera, camera_id, auto_exposure)
+            camera.start()
+
+        send_packet(STREAM_SIGNATURE)
+        workers = []
+        try:
+            for camera_id, camera in enumerate(cameras):
+                worker = threading.Thread(
+                    target=forward_frames, args=(camera, camera_id), daemon=True
+                )
+                worker.start()
+                workers.append(worker)
+            listen_for_controls(cameras)
+        finally:
+            stop_requested.set()
+            for worker in workers:
+                worker.join(timeout=1)

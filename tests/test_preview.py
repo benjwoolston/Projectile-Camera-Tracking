@@ -1,10 +1,12 @@
 """Run on the Mac without SSH, a Pi or captured images."""
 
 import io
+import json
 import shlex
+import sys
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import cameras
 import main
@@ -15,31 +17,127 @@ class PreviewTest(unittest.TestCase):
 
     def test_rotated_preview(self):
         """Check both camera commands and verify the script sent over SSH compiles."""
-        for index in (0, 1):
-            command = cameras.preview_command("rpicam-vid", index)
-            self.assertIn("--hflip", command)
-            self.assertIn("--vflip", command)
-            self.assertEqual(command[command.index("--width") + 1], "1536")
-            self.assertEqual(command[command.index("--height") + 1], "864")
-            self.assertEqual(command[command.index("--framerate") + 1], "120")
+        libcamera = Mock()
+        with patch.dict(sys.modules, {"libcamera": libcamera}):
+            for index in (0, 1):
+                camera = Mock()
+                cameras.configure(camera, index)
+                config = camera.create_video_configuration.call_args.kwargs
+                libcamera.Transform.assert_called_with(hflip=1, vflip=1)
+                self.assertEqual(config["main"]["size"], (1536, 864))
+                self.assertEqual(config["lores"]["size"], (768, 432))
+                controls = config["controls"]
+                self.assertEqual(controls["FrameRate"], 120)
+                self.assertEqual(controls["AfMode"], libcamera.controls.AfModeEnum.Manual)
+                self.assertEqual(controls["LensPosition"], cameras.FOCUS[index])
+                self.assertFalse(controls["AeEnable"])
+                self.assertTrue(controls["AwbEnable"])
+                self.assertNotIn("ColourGains", controls)
+                self.assertEqual(controls["ExposureTime"], cameras.EXPOSURE_US)
         script = shlex.split(main.ssh_command(main.parse_options([]))[-1])[-1]
         compile(script, "cameras.py", "exec")
 
-    def test_jpeg_boundaries_across_reads(self):
-        """Check that split JPEG markers and multiple frames per read are handled."""
-        blocks = [b"noise\xff", b"\xd8first\xff", b"\xd9\xff\xd8second\xff\xd9", b""]
-        with patch.object(cameras.os, "read", side_effect=blocks):
-            images = list(cameras.jpeg_frames(Mock()))
-        self.assertEqual(images, [b"\xff\xd8first\xff\xd9", b"\xff\xd8second\xff\xd9"])
+    def test_fixed_white_balance(self):
+        """Explicit red and blue gains work independently of automatic exposure."""
+        with patch.object(cameras, "COLOUR_GAINS", (1.2, 4.2)):
+            settings = cameras.camera_controls(0, "manual", auto_exposure=True)
+        self.assertFalse(settings["AwbEnable"])
+        self.assertEqual(settings["ColourGains"], (1.2, 4.2))
+
+    def test_auto_exposure(self):
+        """Leave shutter and gain free during the lighting check."""
+        settings = cameras.camera_controls(0, "manual", auto_exposure=True)
+        self.assertTrue(settings["AeEnable"])
+        self.assertTrue(settings["AwbEnable"])
+        self.assertNotIn("ColourGains", settings)
+        self.assertNotIn("ExposureTime", settings)
+        self.assertNotIn("AnalogueGain", settings)
+        options = main.parse_options(["--auto-exposure"])
+        self.assertIn("stream(auto_exposure=True)", main.ssh_command(options)[-1])
+
+    def test_shared_controls(self):
+        """Route manual and automatic browser changes to both camera handles."""
+        server = Mock(control_pipe=io.BytesIO(), control_lock=threading.Lock())
+        handler = main.ViewerHandler.__new__(main.ViewerHandler)
+        handler.server = server
+        handler.path = main.session_path + "controls"
+        handler.send = Mock()
+        handler.send_error = Mock()
+        for exposure, auto in [(500, False), (500, True), (9000, False)]:
+            body = json.dumps(dict(auto=auto, exposure=exposure, gain=4.5)).encode()
+            handler.headers = {"Content-Length": str(len(body)), "X-Viewer": "controls"}
+            handler.rfile = io.BytesIO(body)
+            handler.do_POST()
+        handler.send_error.assert_called_once_with(400)
+        payload = server.control_pipe.getvalue()
+        pair = [Mock(), Mock()]
+        with patch.object(cameras.select, "select", return_value=([1], [], [])), patch.object(
+            cameras.os, "read", side_effect=[payload[:8], payload[8:], b""]
+        ), patch.object(cameras.sys, "stdin", Mock()):
+            cameras.listen_for_controls(pair)
+        for camera in pair:
+            self.assertEqual(camera.set_controls.call_args_list, [
+                call({"AeEnable": False, "ExposureTime": 500, "AnalogueGain": 4.5}),
+                call({"AeEnable": True}),
+            ])
+
+    def test_capture(self):
+        """Release the image buffer before encoding and send the matching readback."""
+        camera = Mock()
+        request = camera.capture_request.return_value
+        request.get_metadata.return_value = {"ExposureTime": 495}
+        encoder = Mock()
+        encoder.encode_jpeg.return_value = b"jpeg"
+        stop = threading.Event()
+        with patch.dict(sys.modules, {"simplejpeg": encoder}), patch.object(
+            cameras, "stop_requested", stop
+        ), patch.object(cameras, "send_packet", side_effect=lambda packet: stop.set()) as send:
+            cameras.forward_frames(camera, 1)
+        encoder.encode_jpeg.assert_called_once_with(
+            request.make_array.return_value, quality=65, colorspace="BGR"
+        )
+        request.make_array.assert_called_once_with("lores")
+        request.release.assert_called_once()
+        send.assert_called_once_with(cameras.frame_header(1, 4, {"ExposureTime": 495}) + b"jpeg")
+
+    def test_preview_metrics(self):
+        """Use Mac time for throughput and sensor time for missing periods."""
+        feed = main.CameraFeed()
+        with patch.object(main.time, "monotonic", side_effect=[1, 1.01, 1.02]):
+            for timestamp in (10000000, 20000000, 50000000):
+                feed.publish(bytes(20000), {"sensor_ns": timestamp, "sensor_fps": 100})
+        stats = feed.status(1.02)
+        self.assertEqual(stats["skipped"], 2)
+        self.assertEqual(stats["mb_per_s"], 2)
+        self.assertEqual(stats["fps"], 100)
+        self.assertEqual(feed.status(5)["mb_per_s"], 0)
 
     def test_packet_format(self):
         """Check that frames arriving in reverse camera order reach the correct views."""
         images = [b"\xff\xd8left\xff\xd9", b"\xff\xd8right\xff\xd9"]
+        metadata = [
+            {"LensPosition": 0.0, "ExposureTime": 498, "FrameDuration": 8333, "AnalogueGain": 2.9,
+             "ColourGains": (1.7, 1.4)},
+            {"LensPosition": 0.75, "SensorTimestamp": 12345678901234},
+        ]
         data = cameras.STREAM_SIGNATURE + b"".join(
-            cameras.FRAME_HEADER.pack(camera_id, len(images[camera_id])) + images[camera_id]
+            cameras.frame_header(camera_id, len(images[camera_id]), metadata[camera_id]) + images[camera_id]
             for camera_id in (1, 0)
         )
         feeds = [main.CameraFeed(), main.CameraFeed()]
         with patch.object(main, "feeds", feeds), patch.object(main, "stop_requested", threading.Event()):
             main.receive_frames(io.BytesIO(data))
+            left, right = main.status()
+        self.assertAlmostEqual(left["sensor_fps"], 120, places=1)
+        self.assertIsNone(right["sensor_fps"])
+        self.assertEqual(left["focus"], 0)
+        self.assertEqual(left["exposure_us"], 498)
+        self.assertAlmostEqual(left["red"], 1.7)
+        self.assertAlmostEqual(left["blue"], 1.4)
+        self.assertIsNone(left["sensor_ns"])
+        self.assertIsNone(left["skipped"])
+        self.assertEqual(right["sensor_ns"], 12345678901234)
+        self.assertEqual(right["focus"], 0.75)
+        self.assertIsNone(right["exposure_us"])
+        self.assertIsNone(right["gain"])
         self.assertEqual([feed.latest_image for feed in feeds], images)

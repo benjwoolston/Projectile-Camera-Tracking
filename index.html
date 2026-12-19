@@ -78,6 +78,11 @@
       padding: 13px 16px;
       font-weight: 550;
     }
+    .readings {
+      padding: 14px 16px;
+      color: #9fdcc5;
+      font: 13px/1.7 ui-monospace, monospace;
+    }
     .video {
       background: #080a0b;
       aspect-ratio: 16/9;
@@ -136,6 +141,22 @@
       opacity: 0.5;
       cursor: default;
     }
+    #controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px 32px;
+      margin: 0 0 20px;
+      padding: 16px;
+      border: 1px solid #323a3f;
+      border-radius: 12px;
+      accent-color: #74dbbd;
+      font-size: 14px;
+    }
+    #controls label { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    #controls output { color: #9fdcc5; font-variant-numeric: tabular-nums; min-width: 5em; }
+    #controls input[type=range] { width: clamp(120px, 16vw, 280px); }
+    #controlError { color: #ffb9b0; }
     #stop {
       border-color: #673d38;
       color: #ffb9b0;
@@ -182,6 +203,16 @@
         <button id="stop">Stop cameras</button>
       </nav>
     </header>
+    <p>__EXPOSURE_MODE__ · Approx. 20 cm lens spacing · Unsynchronised · Uncalibrated</p>
+    <fieldset id="controls">
+      <legend>Both cameras</legend>
+      <label><input id="auto" type="checkbox"> Auto exposure</label>
+      <label>Exposure <input id="exposure" type="range" min="100" max="8000" step="1">
+        <output id="shutterValue"></output></label>
+      <label>Gain <input id="gain" type="range" min="1" max="16" step="0.1">
+        <output id="gainValue"></output></label>
+      <span id="controlError" role="alert"></span>
+    </fieldset>
     <section class="views"></section>
     <footer>
       <span id="state">Connecting to cameras…</span
@@ -196,6 +227,49 @@
     let sessionEnded = false;
     let failedStatusChecks = 0;
 
+    const controls = document.getElementById("controls");
+    const auto = document.getElementById("auto");
+    const exposure = document.getElementById("exposure");
+    const gain = document.getElementById("gain");
+    const controlError = document.getElementById("controlError");
+    const initial = __CONTROLS__;
+    auto.checked = initial.auto;
+    exposure.value = initial.exposure;
+    gain.value = initial.gain;
+
+    /** Keep the slider values visible while automatic mode controls both cameras. */
+    function displayControls() {
+      exposure.disabled = gain.disabled = auto.checked;
+      document.getElementById("shutterValue").value = exposure.value + " µs";
+      document.getElementById("gainValue").value = gain.valueAsNumber.toFixed(1) + "×";
+    }
+
+    /** Send changes in order, keeping only the newest values during a drag. */
+    let sending = false;
+    let pending = null;
+    async function sendControls() {
+      displayControls();
+      pending = {auto: auto.checked, exposure: exposure.valueAsNumber, gain: gain.valueAsNumber};
+      if (sending) return;
+      sending = true;
+      while (pending && !sessionEnded) {
+        const body = JSON.stringify(pending);
+        pending = null;
+        try {
+          const response = await fetch("controls", {
+            method: "POST", headers: {"X-Viewer": "controls"}, body
+          });
+          if (!response.ok) throw Error();
+          controlError.textContent = "";
+        } catch {
+          controlError.textContent = "Settings not sent. Try again.";
+        }
+      }
+      sending = false;
+    }
+    controls.oninput = sendControls;
+    displayControls();
+
     /** Build and return a camera panel connected to its own JPEG stream. */
     function createCameraCard(cameraId) {
       const card = document.createElement("article");
@@ -208,6 +282,10 @@
              aria-label="Enlarge or restore camera ${cameraId}">
           <img alt="Camera ${cameraId}" src="${cameraId}.mjpg">
           <span class="message">Waiting for video…</span>
+        </div>
+        <div class="readings">
+          <div class="settings">Waiting for camera data…</div>
+          <div class="transfer"></div>
         </div>`;
       const video = card.querySelector(".video");
       // Toggle between this camera alone and both cameras side by side.
@@ -224,6 +302,15 @@
       };
       grid.append(card);
       return card;
+    }
+
+    /** Show sensor readbacks only. A dash means the camera omitted a value. */
+    function describeSettings(camera) {
+      const focus = camera.focus?.toFixed(2) ?? "—";
+      const gain = camera.gain?.toFixed(2) ?? "—";
+      const red = camera.red?.toFixed(2) ?? "—";
+      const blue = camera.blue?.toFixed(2) ?? "—";
+      return `Focus ${focus} D · Exposure ${camera.exposure_us ?? "—"} µs · Gain ${gain}× · WB (R/B) ${red} / ${blue}`;
     }
 
     const cards = [0, 1].map(createCameraCard);
@@ -248,11 +335,13 @@
       document.body.classList.add("stopped");
       statusText.textContent = message;
       stopButton.disabled = true;
+      controls.disabled = true;
       // Disconnect each image stream and clear its last frame rate.
       cards.forEach((card) => {
         card.classList.remove("live");
         card.querySelector(".message").textContent = message;
         card.querySelector(".rate").textContent = "Offline";
+        card.querySelector(".readings").textContent = "";
         card.querySelector("img").removeAttribute("src");
       });
     }
@@ -282,9 +371,18 @@
           const card = cards[cameraId];
           const live = camera.frames > 0 && camera.age < 2;
           if (live) liveCount++;
+          // Start manual adjustment near the current automatic exposure.
+          if (live && auto.checked && cameraId === 0 && camera.exposure_us && camera.gain) {
+            exposure.value = camera.exposure_us;
+            gain.value = camera.gain;
+            displayControls();
+          }
+          card.querySelector(".settings").textContent = live ? describeSettings(camera) : "No live data";
+          card.querySelector(".transfer").textContent =
+            `${camera.mb_per_s.toFixed(2)} MB/s JPEG · Est. skipped since start: ${camera.skipped ?? "—"}`;
           card.classList.toggle("live", live);
           card.querySelector(".rate").textContent = live
-            ? camera.fps.toFixed(1) + " fps received"
+            ? `Sensor ≈ ${camera.sensor_fps?.toFixed(1) ?? "—"} fps · Received ${camera.fps.toFixed(1)} fps`
             : "No signal";
           card.querySelector(".message").textContent = camera.frames
             ? "Feed paused"

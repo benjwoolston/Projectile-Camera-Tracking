@@ -15,7 +15,8 @@ import threading
 import time
 import webbrowser
 
-from cameras import FPS, FRAME_HEADER, HEIGHT, STREAM_SIGNATURE, WIDTH
+from cameras import COLOUR_GAINS, EXPOSURE_US, GAIN, exposure_controls
+from cameras import FPS, FRAME_HEADER, HEIGHT, PREVIEW_SIZE, STREAM_SIGNATURE, WIDTH
 
 ROOT = pathlib.Path(__file__).resolve().parent
 stop_requested = threading.Event()
@@ -31,22 +32,46 @@ class CameraFeed:
     frame_count: int = 0
     arrivals: deque = field(default_factory=lambda: deque(maxlen=FPS))
 
-    def publish(self, image):
+    skipped: int = 0
+    compared_intervals: int = 0
+    settings: dict = field(default_factory=dict)
+
+    def publish(self, image, settings):
         """Store a complete frame and wake browsers waiting for an update."""
         with frame_available:
+            # Sensor time reveals gaps even if SSH delivers several frames together.
+            previous_ns = self.settings.get("sensor_ns")
+            current_ns = settings.get("sensor_ns")
+            sensor_fps = self.settings.get("sensor_fps")
+            if previous_ns and current_ns and current_ns > previous_ns and sensor_fps:
+                periods = (current_ns - previous_ns) * sensor_fps / 1e9
+                self.skipped += max(0, round(periods) - 1)
+                self.compared_intervals += 1
+            self.settings = settings
             self.latest_image = image
             self.frame_count += 1
-            self.arrivals.append(time.monotonic())
+            self.arrivals.append((time.monotonic(), len(image)))
             frame_available.notify_all()
 
     def status(self, now):
         """Estimate the received frame rate over the most recent arrivals."""
-        age = now - self.arrivals[-1] if self.arrivals else None
-        fps = 0
+        age = now - self.arrivals[-1][0] if self.arrivals else None
+        fps = mb_per_s = 0
         if len(self.arrivals) > 1 and age < 2:
-            elapsed = max(0.001, self.arrivals[-1] - self.arrivals[0])
+            start, first_size = self.arrivals[0]
+            elapsed = max(0.001, self.arrivals[-1][0] - start)
             fps = (len(self.arrivals) - 1) / elapsed
-        return {"frames": self.frame_count, "fps": round(fps, 1), "age": age}
+            # The first packet arrived at the start of the measured interval.
+            payload = sum(size for _, size in self.arrivals) - first_size
+            mb_per_s = payload / elapsed / 1_000_000
+        return {
+            "frames": self.frame_count,
+            "fps": round(fps, 1),
+            "age": age,
+            "mb_per_s": round(mb_per_s, 2),
+            "skipped": self.skipped if self.compared_intervals else None,
+            **self.settings,
+        }
 
 
 feeds = [CameraFeed(), CameraFeed()]
@@ -85,11 +110,32 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        """Stop the viewer only when the session path and stop header match."""
-        if self.path != session_path + "stop" or self.headers.get("X-Viewer") != "stop":
+        """Accept only the local viewer's stop and camera control requests."""
+        action = self.headers.get("X-Viewer")
+        if action not in ("controls", "stop") or self.path != session_path + action:
             return self.send_error(403)
-        self.send("text/plain", b"stopped")
-        stop_requested.set()
+        if action == "stop":
+            self.send("text/plain", b"stopped")
+            stop_requested.set()
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 256:
+                return self.send_error(400)
+            settings = json.loads(self.rfile.read(length))
+            exposure_controls(**settings)
+        except (TypeError, ValueError):
+            return self.send_error(400)
+
+        try:
+            with self.server.control_lock:
+                self.server.control_pipe.write(json.dumps(settings).encode() + b"\n")
+                self.server.control_pipe.flush()
+                self.server.settings = settings
+        except (OSError, ValueError):
+            return self.send_error(503)
+        self.send("text/plain", b"sent")
 
     def do_GET(self):
         """Route a request to the page, frame statistics or one camera stream."""
@@ -97,7 +143,9 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         resource = self.path[len(session_path) :]
         if resource == "":
-            return self.send("text/html; charset=utf-8", self.server.page)
+            settings = json.dumps(self.server.settings).encode()
+            page = self.server.page.replace(b"__CONTROLS__", settings)
+            return self.send("text/html; charset=utf-8", page)
         if resource == "stats":
             return self.send("application/json", json.dumps(status()).encode())
         if resource not in ["0.mjpg", "1.mjpg"]:
@@ -144,7 +192,8 @@ def receive_frames(ssh_output):
             header = ssh_output.read(FRAME_HEADER.size)
             if len(header) != FRAME_HEADER.size:
                 break
-            camera_id, size = FRAME_HEADER.unpack(header)
+            (camera_id, size, sensor_ns, duration_us, exposure, focus,
+             gain, red, blue) = FRAME_HEADER.unpack(header)
             if camera_id > 1 or not 4 <= size <= 8_000_000:
                 raise ValueError("Invalid video header")
             image = ssh_output.read(size)
@@ -153,7 +202,15 @@ def receive_frames(ssh_output):
             if not (image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9")):
                 continue
             feed = feeds[camera_id]
-            feed.publish(image)
+            feed.publish(image, {
+                "sensor_fps": 1_000_000 / duration_us if duration_us else None,
+                "sensor_ns": sensor_ns or None,
+                "exposure_us": exposure or None,
+                "focus": focus if focus >= 0 else None,
+                "gain": gain if gain > 0 else None,
+                "red": red if red > 0 else None,
+                "blue": blue if blue > 0 else None,
+            })
             if feed.frame_count == 1:
                 print(f"Camera {camera_id} is live.", flush=True)
     finally:
@@ -163,6 +220,7 @@ def receive_frames(ssh_output):
 def parse_options(argv=None):
     """Read the browser and SSH login options from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--auto-exposure", action="store_true", help="Automatically adjust exposure and gain at startup")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--batch", action="store_true", help="Disable SSH prompts")
     return parser.parse_args(argv)
@@ -186,7 +244,7 @@ def ssh_command(options):
     if options.batch:
         args += ["-o", "BatchMode=yes"]
     script = (ROOT / "cameras.py").read_text()
-    script += "\nstream()\n"
+    script += f"\nstream(auto_exposure={options.auto_exposure})\n"
     return args + ["benpi", "python3 -u -c " + shlex.quote(script)]
 
 
@@ -211,6 +269,8 @@ def run_viewer(server, options):
     ssh_process = subprocess.Popen(
         ssh_command(options), stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
+    server.control_pipe = ssh_process.stdin
+    server.control_lock = threading.Lock()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=receive_frames, args=(ssh_process.stdout,), daemon=True).start()
     try:
@@ -235,7 +295,7 @@ def run_viewer(server, options):
 def main():
     """Prepare the page and start the viewer on an available local port."""
     options = parse_options()
-    geometry = f"{WIDTH} × {HEIGHT}"
+    geometry = f"Sensor {WIDTH} × {HEIGHT} · Preview {PREVIEW_SIZE[0]} × {PREVIEW_SIZE[1]}"
     page = (ROOT / "index.html").read_text()
     page = page.replace("__GEOMETRY__", geometry).replace("__TARGET__", str(FPS))
 
@@ -244,7 +304,9 @@ def main():
 
     # Let macOS pick a free port. Only this Mac can access the viewer.
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ViewerHandler) as server:
-        server.page = page.encode()
+        server.settings = {"auto": options.auto_exposure, "exposure": EXPOSURE_US, "gain": GAIN}
+        mode = "Auto WB" if COLOUR_GAINS is None else "Manual WB"
+        server.page = page.replace("__EXPOSURE_MODE__", mode).encode()
         return run_viewer(server, options)
 
 
