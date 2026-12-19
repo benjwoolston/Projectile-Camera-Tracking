@@ -167,7 +167,7 @@ class PreviewTest(unittest.TestCase):
         feeds = [main.CameraFeed(), main.CameraFeed()]
         with patch.object(main, "feeds", feeds), patch.object(main, "stop_requested", threading.Event()):
             main.receive_frames(io.BytesIO(data))
-            left, right = main.status()
+            left, right = main.status()["cameras"]
         self.assertAlmostEqual(left["sensor_fps"], 120, places=1)
         self.assertIsNone(right["sensor_fps"])
         self.assertEqual(left["focus"], 0)
@@ -181,3 +181,81 @@ class PreviewTest(unittest.TestCase):
         self.assertIsNone(right["exposure_us"])
         self.assertIsNone(right["gain"])
         self.assertEqual([feed.latest_image for feed in feeds], images)
+
+    def test_pair_limit(self):
+        """Match either arrival order, including 75 µs but excluding 75 µs plus 1 ns."""
+        pairs = main.StereoPairs()
+        for index, delta in enumerate([75000, -25000, 75001]):
+            timestamp = 10000000 * (index + 1)
+            pairs.add(1, timestamp + delta, b"right", 0.1)
+            pairs.add(0, timestamp, b"left", 0.2)
+        stats = pairs.status(0.3)
+        self.assertEqual(stats["rate"], 2)
+        self.assertEqual(stats["latest"], 25)
+        self.assertEqual(stats["median"], 50)
+        self.assertEqual(stats["maximum"], 75)
+        self.assertEqual(stats["rejected"], 1)
+        self.assertAlmostEqual(stats["percent"], 200 / 3)
+        self.assertEqual(pairs.latest[0][0], 20000000)
+        self.assertEqual(pairs.status(2)["rate"], 0)
+        self.assertIsNone(pairs.status(2)["latest"])
+
+    def test_missing_partner(self):
+        """Skip a lost partner, recover the next pair and expire stalled frames."""
+        pairs = main.StereoPairs()
+        pairs.add(0, 10000000, b"old", 0)
+        pairs.add(0, 19000000, b"new", 0.01)
+        pairs.add(1, 19000100, b"right", 0.02)
+        pairs.add(1, 0, b"no timestamp", 0.03)
+        pairs.add(1, 28000000, b"waiting", 0.04)
+        self.assertEqual(pairs.latest[0][1], b"new")
+        self.assertEqual(pairs.status(0.05)["unmatched"], [1, 1])
+        self.assertEqual(pairs.status(1)["unmatched"], [1, 2])
+        self.assertEqual(pairs.accepted, 1)
+        self.assertIsNone(main.status()["pairs"])
+
+    def test_pair_stats_from_stream(self):
+        """Check the browser payload after receiving two JPEGs in reverse order."""
+        pairs = main.StereoPairs()
+        jpeg = b"\xff\xd8test\xff\xd9"
+        data = cameras.STREAM_SIGNATURE + b"".join(
+            cameras.frame_header(i, len(jpeg), {"SensorTimestamp": 1000000 + i * 65000})
+            + jpeg for i in (1, 0)
+        )
+        with patch.object(main, "feeds", [main.CameraFeed(), main.CameraFeed()]), patch.object(
+            main, "stop_requested", threading.Event()
+        ):
+            main.receive_frames(io.BytesIO(data), pairs)
+            stats = json.loads(json.dumps(main.status(pairs)))
+        self.assertEqual(stats["pairs"]["latest"], 65)
+        self.assertEqual(stats["pairs"]["percent"], 100)
+        self.assertEqual([feed["frames"] for feed in stats["cameras"]], [1, 1])
+
+    def test_live_threshold(self):
+        """A live change resets pairing stats and keeps the next waiting frame."""
+        pairs = main.StereoPairs()
+        pairs.add(0, 1000000, b"L", 0)
+        pairs.add(1, 1050000, b"R", 0)
+        pairs.add(0, 10000000, b"L", 0.01)
+        handler = main.ViewerHandler.__new__(main.ViewerHandler)
+        handler.server = Mock(pairs=pairs)
+        handler.path = main.session_path + "threshold"
+        handler.send = Mock()
+        handler.send_error = Mock()
+        for limit in [24, 201, True, 25.5, 25]:
+            body = json.dumps(limit).encode()
+            handler.headers = {"X-Viewer": "threshold", "Content-Length": str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            handler.do_POST()
+        self.assertEqual(handler.send_error.call_args_list, [call(400)] * 4)
+        self.assertEqual(pairs.status(0.01)["limit"], 25)
+        self.assertIsNone(pairs.latest)
+        self.assertEqual(pairs.status(0.01)["rate"], 0)
+        pairs.add(1, 10025000, b"R", 0.01)
+        pairs.add(0, 20000000, b"L", 0.02)
+        pairs.add(1, 20025001, b"R", 0.02)
+        pairs.set_limit(25)
+        self.assertEqual((pairs.accepted, pairs.rejected), (1, 1))
+        pairs.set_limit(200)
+        self.assertEqual((pairs.accepted, pairs.rejected), (0, 0))
+        handler.server.control_pipe.write.assert_not_called()

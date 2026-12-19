@@ -9,6 +9,7 @@ import pathlib
 import secrets
 import shlex
 import signal
+from statistics import median
 import subprocess
 import sys
 import threading
@@ -77,11 +78,93 @@ class CameraFeed:
 feeds = [CameraFeed(), CameraFeed()]
 
 
-def status():
+def status(pairs=None):
     """Read both feeds at the same instant for the browser's status display."""
     with frame_available:
         now = time.monotonic()
-        return [feed.status(now) for feed in feeds]
+        return {
+            "cameras": [feed.status(now) for feed in feeds],
+            "pairs": pairs.status(now) if pairs else None,
+        }
+
+
+MIN_LIMIT_US = 25
+DEFAULT_LIMIT_US = 75
+MAX_LIMIT_US = 200
+
+
+class StereoPairs:
+    """Match ordered streams once per frame, keeping only the latest accepted JPEG pair."""
+
+    def __init__(self):
+        """Keep small queues for uneven delivery over SSH."""
+        self.pending = [deque(), deque()]
+        self.set_limit(DEFAULT_LIMIT_US)
+
+    def set_limit(self, limit_us):
+        """Start fresh statistics at a new threshold without losing queued frames."""
+        if type(limit_us) is not int or not MIN_LIMIT_US <= limit_us <= MAX_LIMIT_US:
+            raise ValueError("Invalid pairing threshold")
+        if getattr(self, "limit_us", None) == limit_us:
+            return
+        self.limit_us = limit_us
+        self.latest = None
+        self.accepted = 0
+        self.rejected = 0
+        self.unmatched = [0, 0]
+        self.recent = deque()
+
+    def expire(self, now):
+        """Bound memory during a stall and keep one second of accepted timing samples."""
+        for camera_id, queue in enumerate(self.pending):
+            while queue and (len(queue) > 16 or now - queue[0][2] > 0.25):
+                queue.popleft()
+                self.unmatched[camera_id] += 1
+        while self.recent and now - self.recent[0][0] >= 1:
+            self.recent.popleft()
+
+    def add(self, camera_id, sensor_ns, image, now):
+        """Compare sensor times in nanoseconds. Arrival time only controls expiry and rate."""
+        self.expire(now)
+        if not sensor_ns:
+            self.unmatched[camera_id] += 1
+            return
+        self.pending[camera_id].append((sensor_ns, image, now))
+        left, right = self.pending
+        while left and right:
+            delta_ns = right[0][0] - left[0][0]
+            if abs(delta_ns) <= self.limit_us * 1000:
+                self.latest = (left.popleft(), right.popleft())
+                self.accepted += 1
+                self.recent.append((now, abs(delta_ns) / 1000))
+            elif abs(delta_ns) < 500_000_000 / SYNC_FPS:
+                # Same nominal frame period, but too far apart to use.
+                left.popleft()
+                right.popleft()
+                self.rejected += 1
+            else:
+                # A partner is missing. Preserve the newer frame for the next match.
+                older = 0 if delta_ns > 0 else 1
+                self.pending[older].popleft()
+                self.unmatched[older] += 1
+        self.expire(now)
+
+    def status(self, now):
+        """Report recent absolute skew and totals at the current threshold, excluding pending frames."""
+        self.expire(now)
+        skews = [skew for _, skew in self.recent]
+        resolved = 2 * (self.accepted + self.rejected) + sum(self.unmatched)
+        return {
+            "limit": self.limit_us,
+            "rate": len(skews),
+            "latest": skews[-1] if skews else None,
+            "median": median(skews) if skews else None,
+            "maximum": max(skews, default=None),
+            "accepted": self.accepted,
+            "rejected": self.rejected,
+            "unmatched": list(self.unmatched),
+            "percent": 200 * self.accepted / resolved if resolved else None,
+        }
 
 
 class ViewerHandler(http.server.BaseHTTPRequestHandler):
@@ -110,9 +193,9 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        """Accept only the local viewer's stop and camera control requests."""
+        """Accept only the local viewer's stop, pairing and camera control requests."""
         action = self.headers.get("X-Viewer")
-        if action not in ("controls", "stop") or self.path != session_path + action:
+        if action not in ("controls", "threshold", "stop") or self.path != session_path + action:
             return self.send_error(403)
         if action == "stop":
             self.send("text/plain", b"stopped")
@@ -124,6 +207,12 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             if not 0 < length <= 256:
                 return self.send_error(400)
             settings = json.loads(self.rfile.read(length))
+            if action == "threshold":
+                if self.server.pairs is None:
+                    return self.send_error(409)
+                with frame_available:
+                    self.server.pairs.set_limit(settings)
+                return self.send("text/plain", b"updated")
             exposure_controls(**settings)
         except (TypeError, ValueError):
             return self.send_error(400)
@@ -147,7 +236,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             page = self.server.page.replace(b"__CONTROLS__", settings)
             return self.send("text/html; charset=utf-8", page)
         if resource == "stats":
-            return self.send("application/json", json.dumps(status()).encode())
+            return self.send("application/json", json.dumps(status(self.server.pairs)).encode())
         if resource not in ["0.mjpg", "1.mjpg"]:
             return self.send_error(404)
         self.stream_camera(int(resource[0]))
@@ -178,7 +267,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             )
 
 
-def receive_frames(ssh_output):
+def receive_frames(ssh_output, pairs=None):
     """Publish only complete JPEGs, keeping just the newest frame per camera."""
     try:
         signature = ssh_output.read(len(STREAM_SIGNATURE))
@@ -211,6 +300,9 @@ def receive_frames(ssh_output):
                 "red": red if red > 0 else None,
                 "blue": blue if blue > 0 else None,
             })
+            if pairs is not None:
+                with frame_available:
+                    pairs.add(camera_id, sensor_ns, image, time.monotonic())
             if feed.frame_count == 1:
                 print(f"Camera {camera_id} is live.", flush=True)
     finally:
@@ -272,10 +364,11 @@ def run_viewer(server, options):
     ssh_process = subprocess.Popen(
         ssh_command(options), stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
+    server.pairs = None if options.no_sync else StereoPairs()
     server.control_pipe = ssh_process.stdin
     server.control_lock = threading.Lock()
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=receive_frames, args=(ssh_process.stdout,), daemon=True).start()
+    threading.Thread(target=receive_frames, args=(ssh_process.stdout, server.pairs), daemon=True).start()
     try:
         # Wait for the first image before opening the browser.
         with frame_available:
@@ -310,7 +403,7 @@ def main():
     # Let macOS pick a free port. Only this Mac can access the viewer.
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ViewerHandler) as server:
         server.settings = {"auto": options.auto_exposure, "exposure": EXPOSURE_US, "gain": GAIN}
-        mode = "Auto WB" if COLOUR_GAINS is None else "Manual WB"
+        mode = "Auto white balance" if COLOUR_GAINS is None else "Manual white balance"
         server.page = page.replace("__EXPOSURE_MODE__", mode).encode()
         return run_viewer(server, options)
 

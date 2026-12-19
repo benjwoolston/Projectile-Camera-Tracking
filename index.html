@@ -141,6 +141,41 @@
       opacity: 0.5;
       cursor: default;
     }
+    #pairStats {
+      background: #182326;
+      border-radius: 12px;
+      padding: 14px 18px;
+      margin-bottom: 18px;
+      font-size: 14px;
+      line-height: 1.8;
+      font-variant-numeric: tabular-nums;
+    }
+    #pairStats label { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    #threshold {
+      appearance: none;
+      width: clamp(140px, 25vw, 360px);
+      height: 24px;
+      cursor: pointer;
+      /* 25–50 µs spans one seventh of the thumb's travel. */
+      background: linear-gradient(to right, #ff6262 14.2857%, #74dbbd 14.2857%)
+        center / calc(100% - 16px) 6px no-repeat;
+    }
+    #threshold::-webkit-slider-thumb {
+      appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: white;
+    }
+    #threshold::-moz-range-thumb {
+      width: 16px;
+      height: 16px;
+      border: none;
+      border-radius: 50%;
+      background: white;
+    }
+    #pairRate { color: #9fdcc5; margin-right: 18px; }
+    #pairTotals { color: #c5d5dc; }
     #controls {
       display: flex;
       flex-wrap: wrap;
@@ -213,6 +248,14 @@
         <output id="gainValue"></output></label>
       <span id="controlError" role="alert"></span>
     </fieldset>
+    <section id="pairStats" hidden aria-label="Stereo preview timing">
+      <label>Pairing threshold
+        <input id="threshold" type="range" min="25" max="200" step="1" value="75">
+        <output id="limitValue" for="threshold"></output>
+      </label>
+      <strong id="pairRate"></strong><span id="pairSkew"></span>
+      <div id="pairTotals"></div>
+    </section>
     <section class="views"></section>
     <footer>
       <span id="state">Connecting to cameras…</span
@@ -312,7 +355,7 @@
       const gain = camera.gain?.toFixed(2) ?? "—";
       const red = camera.red?.toFixed(2) ?? "—";
       const blue = camera.blue?.toFixed(2) ?? "—";
-      return `Focus ${focus} D · Exposure ${camera.exposure_us ?? "—"} µs · Gain ${gain}× · WB (R/B) ${red} / ${blue}`;
+      return `Focus ${focus} D · Exposure ${camera.exposure_us ?? "—"} µs · Gain ${gain}× · White balance (WB) · Red (R) ${red}× / Blue (B) ${blue}×`;
     }
 
     const cards = [0, 1].map(createCameraCard);
@@ -335,6 +378,7 @@
     function showDisconnected(message) {
       sessionEnded = true;
       syncLabel.textContent = "Offline";
+      document.getElementById("pairStats").hidden = true;
       document.body.classList.add("stopped");
       statusText.textContent = message;
       stopButton.disabled = true;
@@ -361,6 +405,50 @@
         showDisconnected("Disconnected · Check Terminal");
       }
     };
+    const threshold = document.getElementById("threshold");
+    const limitValue = document.getElementById("limitValue");
+    let updatingLimit = false;
+
+    // Keep requests in order and skip intermediate positions during a fast drag.
+    threshold.oninput = async () => {
+      limitValue.value = threshold.value + " µs";
+      if (updatingLimit) return;
+      updatingLimit = true;
+      try {
+        let sent;
+        do {
+          sent = threshold.value;
+          const response = await fetch("threshold", {
+            method: "POST", headers: {"X-Viewer": "threshold"}, body: sent
+          });
+          if (!response.ok) throw Error();
+        } while (sent !== threshold.value && !sessionEnded);
+        controlError.textContent = "";
+      } catch {
+        controlError.textContent = "Threshold update failed. Check the active limit below.";
+      } finally {
+        updatingLimit = false;
+      }
+    };
+
+    /** Show recent timing separately from totals accumulated since startup. */
+    function displayPairs(pairs) {
+      if (!pairs) return;
+      if (!updatingLimit && document.activeElement !== threshold) {
+        threshold.value = pairs.limit;
+        limitValue.value = pairs.limit + " µs";
+      }
+      document.getElementById("pairStats").hidden = false;
+      document.getElementById("pairRate").textContent =
+        `Stereo preview · ${pairs.rate} pairs/s · ≤ ${pairs.limit} µs`;
+      document.getElementById("pairSkew").textContent = pairs.rate
+        ? `Last second · Absolute skew (µs) · Latest ${pairs.latest.toFixed(1)} · Median ${pairs.median.toFixed(1)} · Max ${pairs.maximum.toFixed(1)}`
+        : "No accepted pairs in the last second";
+      const percent = pairs.percent === null ? "—" : pairs.percent.toFixed(2) + "%";
+      document.getElementById("pairTotals").textContent =
+        `Since limit change · ${percent} of frames paired · ${pairs.accepted} accepted pairs · ${pairs.rejected} rejected pairs · Unmatched frames C0 / C1: ${pairs.unmatched.join(" / ")}`;
+    }
+
     /** Refresh the connection and frame rates once a second while video streams separately. */
     async function refreshStatus() {
       try {
@@ -370,7 +458,8 @@
         failedStatusChecks = 0;
         let liveCount = 0;
         // Mark a feed as paused after two seconds without a frame.
-        stats.forEach((camera, cameraId) => {
+        displayPairs(stats.pairs);
+        stats.cameras.forEach((camera, cameraId) => {
           const card = cards[cameraId];
           const live = camera.frames > 0 && camera.age < 2;
           if (live) liveCount++;
@@ -394,7 +483,7 @@
         // The Pi only starts streaming after both cameras report readiness.
         syncLabel.textContent = syncEnabled ? "Waiting for both feeds" : "Sync off";
         if (syncEnabled && liveCount === 2) {
-          syncLabel.textContent = "Software sync ready · Frame pairing pending";
+          syncLabel.textContent = "Software sync ready";
         }
         statusText.textContent =
           liveCount +
