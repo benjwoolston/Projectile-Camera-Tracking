@@ -4,6 +4,7 @@ import json
 import os
 import select
 import signal
+import socket
 import struct
 import sys
 import threading
@@ -17,6 +18,7 @@ STREAM_SIGNATURE = b"BENCAM04"
 WIDTH, HEIGHT = 1536, 864
 PREVIEW_SIZE = (768, 432)
 FPS = 120
+SYNC_FPS = 110  # The client needs room to shorten frames to catch up.
 
 # Starting values for this rig. Tune focus separately for cameras 0 and 1.
 FOCUS = (0.5, 0.5)
@@ -53,16 +55,25 @@ def camera_controls(camera_id, manual_focus, auto_exposure=False):
     return settings
 
 
-def configure(camera, camera_id, auto_exposure=False):
+def configure(camera, camera_id, auto_exposure=False, sync=True):
     """Rotate the upside-down mounts and select the same sensor crop on both cameras."""
     from libcamera import Transform, controls
+
+    settings = camera_controls(camera_id, controls.AfModeEnum.Manual, auto_exposure)
+    if sync:
+        try:
+            modes = controls.rpi.SyncModeEnum
+        except AttributeError as error:
+            raise RuntimeError("Camera software lacks sync support. Try --no-sync.") from error
+        settings["FrameRate"] = SYNC_FPS
+        settings["SyncMode"] = modes.Server if camera_id == 0 else modes.Client
 
     config = camera.create_video_configuration(
         main={"size": (WIDTH, HEIGHT), "format": "RGB888"},
         lores={"size": PREVIEW_SIZE, "format": "RGB888"},
         sensor={"output_size": (WIDTH, HEIGHT), "bit_depth": 10},
         transform=Transform(hflip=1, vflip=1),
-        controls=camera_controls(camera_id, controls.AfModeEnum.Manual, auto_exposure),
+        controls=settings,
         buffer_count=8,
         queue=True,  # Pick up the latest buffered frame after JPEG encoding.
     )
@@ -138,10 +149,63 @@ def listen_for_controls(cameras):
                 camera.set_controls(settings)
 
 
-def stream(auto_exposure=False):
+def start_cameras(cameras, sync, timeout=12):
+    """Start the client first and wait for both cameras to report SyncReady."""
+    if not sync:
+        for camera in cameras:
+            camera.start()
+        return
+
+    ready = [threading.Event(), threading.Event()]
+
+    def check_ready(request, event):
+        """Remember the first ready signal even if the preview skips that frame."""
+        if request.get_metadata().get("SyncReady"):
+            event.set()
+
+    for camera, event in zip(cameras, ready):
+        camera.pre_callback = lambda request, flag=event: check_ready(request, flag)
+
+    server, client = cameras
+    client.start()
+    server.start()
+    deadline = time.monotonic() + timeout
+    try:
+        for index, event in enumerate(ready):
+            while not event.wait(0.1):
+                if stop_requested.is_set():
+                    return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Camera {index} did not report SyncReady. "
+                        "Check Pi camera software and networking or try --no-sync."
+                    )
+    finally:
+        for camera in cameras:
+            camera.pre_callback = None
+
+
+def check_sync_network():
+    """Test libcamera's default IPv4 multicast membership without sending traffic."""
+    group = "239.255.255.250"
+    membership = socket.inet_aton(group) + socket.inet_aton("0.0.0.0")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+    except OSError as error:
+        raise SystemExit(
+            f"Camera sync cannot join IPv4 multicast {group}: {error}. "
+            f"On the Pi, check 'ip -4 route get {group}'. "
+            "Use --no-sync for independent preview."
+        ) from error
+
+
+def stream(auto_exposure=False, sync=True):
     """Run one preview worker per camera and close both cameras when SSH disconnects."""
     from picamera2 import Picamera2
 
+    if sync:
+        check_sync_network()
     os.set_blocking(sys.stdout.fileno(), False)
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop_requested.set())
@@ -153,8 +217,10 @@ def stream(auto_exposure=False):
             cleanup.callback(camera.close)
             cameras.append(camera)
         for camera_id, camera in enumerate(cameras):
-            configure(camera, camera_id, auto_exposure)
-            camera.start()
+            configure(camera, camera_id, auto_exposure, sync)
+        start_cameras(cameras, sync)
+        if stop_requested.is_set():
+            return
 
         send_packet(STREAM_SIGNATURE)
         workers = []

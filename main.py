@@ -16,7 +16,7 @@ import time
 import webbrowser
 
 from cameras import COLOUR_GAINS, EXPOSURE_US, GAIN, exposure_controls
-from cameras import FPS, FRAME_HEADER, HEIGHT, PREVIEW_SIZE, STREAM_SIGNATURE, WIDTH
+from cameras import FPS, SYNC_FPS, FRAME_HEADER, HEIGHT, PREVIEW_SIZE, STREAM_SIGNATURE, WIDTH
 
 ROOT = pathlib.Path(__file__).resolve().parent
 stop_requested = threading.Event()
@@ -185,7 +185,7 @@ def receive_frames(ssh_output):
         if signature != STREAM_SIGNATURE:
             print("No video session. See the SSH or Pi message above.", flush=True)
             return
-        print("Connected to benpi. Starting cameras 0 and 1.", flush=True)
+        print("Connected to benpi. Receiving both camera streams.", flush=True)
         while not stop_requested.is_set():
             # Both cameras share one SSH connection. The header identifies the
             # camera and tells us exactly how many bytes to read for this JPEG.
@@ -221,6 +221,7 @@ def parse_options(argv=None):
     """Read the browser and SSH login options from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--auto-exposure", action="store_true", help="Automatically adjust exposure and gain at startup")
+    parser.add_argument("--no-sync", action="store_true", help="Preview independently at 120 fps")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--batch", action="store_true", help="Disable SSH prompts")
     return parser.parse_args(argv)
@@ -244,7 +245,7 @@ def ssh_command(options):
     if options.batch:
         args += ["-o", "BatchMode=yes"]
     script = (ROOT / "cameras.py").read_text()
-    script += f"\nstream(auto_exposure={options.auto_exposure})\n"
+    script += f"\nstream(auto_exposure={options.auto_exposure}, sync={not options.no_sync})\n"
     return args + ["benpi", "python3 -u -c " + shlex.quote(script)]
 
 
@@ -266,6 +267,8 @@ def run_viewer(server, options):
     """Start SSH and HTTP, open the viewer after the first frame and clean up on exit."""
     url = f"http://127.0.0.1:{server.server_port}{session_path}"
     print("Connecting to benpi. Enter your Pi password if prompted.", flush=True)
+    if not options.no_sync:
+        print("Waiting for software sync on both cameras…", flush=True)
     ssh_process = subprocess.Popen(
         ssh_command(options), stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
@@ -297,7 +300,9 @@ def main():
     options = parse_options()
     geometry = f"Sensor {WIDTH} × {HEIGHT} · Preview {PREVIEW_SIZE[0]} × {PREVIEW_SIZE[1]}"
     page = (ROOT / "index.html").read_text()
-    page = page.replace("__GEOMETRY__", geometry).replace("__TARGET__", str(FPS))
+    target = FPS if options.no_sync else SYNC_FPS
+    page = page.replace("__GEOMETRY__", geometry).replace("__TARGET__", str(target))
+    page = page.replace("__SYNC_ENABLED__", json.dumps(not options.no_sync))
 
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop_requested.set())

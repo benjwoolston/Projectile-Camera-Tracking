@@ -4,7 +4,7 @@ The goal of this project is to track an orange ping-pong ball in 3D. A single ca
 
 The first step is to find out whether **both cameras can see the whole throw**. If the ball leaves one view halfway through its flight, we lose the second angle we need to estimate depth. This viewer puts both feeds side by side on a Mac so we can adjust the camera positions and check the overlap before collecting any data.
 
-The current version is a live preview. The cameras run independently, and the viewer doesn’t record video, synchronise frames or track the ball yet.
+The current version is a live preview. The Pi uses software synchronisation. The viewer doesn’t yet pair frames, record video or track the ball.
 
 ## How a frame gets from the Pi to the browser
 
@@ -24,7 +24,9 @@ Camera 1 ─┘                                      └─ Camera 1 view
 
 ### The Pi streams both views
 
-The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 120 fps** per camera.
+The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 110 fps** per camera. This leaves room for the client to shorten frames while adjusting its timing, as described in [Raspberry Pi’s software sync guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#software-camera-synchronisation). The independent preview still targets 120 fps.
+
+Camera 1 starts first as the client. Camera 0 then starts as the timing server. The Pi waits up to 12 seconds for both cameras to report `SyncReady` before streaming. This confirms startup readiness. Measuring timestamp differences between individual frames is a separate step.
 
 To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi releases the full-resolution frames without saving or transmitting them.
 

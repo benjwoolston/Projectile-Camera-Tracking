@@ -27,7 +27,9 @@ class PreviewTest(unittest.TestCase):
                 self.assertEqual(config["main"]["size"], (1536, 864))
                 self.assertEqual(config["lores"]["size"], (768, 432))
                 controls = config["controls"]
-                self.assertEqual(controls["FrameRate"], 120)
+                self.assertEqual(controls["FrameRate"], 110)
+                modes = libcamera.controls.rpi.SyncModeEnum
+                self.assertEqual(controls["SyncMode"], (modes.Server, modes.Client)[index])
                 self.assertEqual(controls["AfMode"], libcamera.controls.AfModeEnum.Manual)
                 self.assertEqual(controls["LensPosition"], cameras.FOCUS[index])
                 self.assertFalse(controls["AeEnable"])
@@ -36,6 +38,44 @@ class PreviewTest(unittest.TestCase):
                 self.assertEqual(controls["ExposureTime"], cameras.EXPOSURE_US)
         script = shlex.split(main.ssh_command(main.parse_options([]))[-1])[-1]
         compile(script, "cameras.py", "exec")
+
+    def test_sync_startup(self):
+        """The client listens first and both readiness signals are required."""
+        server, client = Mock(), Mock()
+        order = []
+        request = Mock()
+        request.get_metadata.return_value = {"SyncReady": True}
+        client.start.side_effect = lambda: order.append(1)
+        server.start.side_effect = lambda: order.append(0)
+        with self.assertRaisesRegex(RuntimeError, "Camera 0"):
+            cameras.start_cameras([server, client], True, timeout=0)
+        self.assertEqual(order, [1, 0])
+        server.start.side_effect = lambda: server.pre_callback(request)
+        with self.assertRaisesRegex(RuntimeError, "Camera 1"):
+            cameras.start_cameras([server, client], True, timeout=0)
+        client.start.side_effect = lambda: client.pre_callback(request)
+        cameras.start_cameras([server, client], True, timeout=0)
+        self.assertIsNone(server.pre_callback)
+        self.assertIsNone(client.pre_callback)
+
+    def test_sync_network_error(self):
+        """Surface the OS error before libcamera can repeatedly retry membership."""
+        with patch.object(cameras.socket, "socket") as create:
+            probe = create.return_value.__enter__.return_value
+            probe.setsockopt.side_effect = OSError(19, "No such device")
+            with self.assertRaisesRegex(SystemExit, "No such device"):
+                cameras.check_sync_network()
+
+    def test_independent_preview(self):
+        """The previous 120 fps preview works without software sync controls."""
+        camera = Mock()
+        with patch.dict(sys.modules, {"libcamera": Mock()}):
+            cameras.configure(camera, 0, sync=False)
+        settings = camera.create_video_configuration.call_args.kwargs["controls"]
+        self.assertEqual(settings["FrameRate"], 120)
+        self.assertNotIn("SyncMode", settings)
+        options = main.parse_options(["--no-sync"])
+        self.assertIn("sync=False", main.ssh_command(options)[-1])
 
     def test_fixed_white_balance(self):
         """Explicit red and blue gains work independently of automatic exposure."""
@@ -53,7 +93,7 @@ class PreviewTest(unittest.TestCase):
         self.assertNotIn("ExposureTime", settings)
         self.assertNotIn("AnalogueGain", settings)
         options = main.parse_options(["--auto-exposure"])
-        self.assertIn("stream(auto_exposure=True)", main.ssh_command(options)[-1])
+        self.assertIn("stream(auto_exposure=True, sync=True)", main.ssh_command(options)[-1])
 
     def test_shared_controls(self):
         """Route manual and automatic browser changes to both camera handles."""

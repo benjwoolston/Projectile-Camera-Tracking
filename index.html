@@ -203,7 +203,7 @@
         <button id="stop">Stop cameras</button>
       </nav>
     </header>
-    <p>__EXPOSURE_MODE__ · Approx. 20 cm lens spacing · Unsynchronised · Uncalibrated</p>
+    <p>__EXPOSURE_MODE__ · Approx. 20 cm lens spacing · <span id="sync">Waiting for feeds</span> · Uncalibrated</p>
     <fieldset id="controls">
       <legend>Both cameras</legend>
       <label><input id="auto" type="checkbox"> Auto exposure</label>
@@ -220,6 +220,8 @@
     </footer>
   </main>
   <script>
+    const syncEnabled = __SYNC_ENABLED__;
+    const syncLabel = document.getElementById("sync");
     const grid = document.querySelector(".views");
     const fullscreenButton = document.getElementById("full");
     const stopButton = document.getElementById("stop");
@@ -332,6 +334,7 @@
     /** Stop status updates and show why the session ended. */
     function showDisconnected(message) {
       sessionEnded = true;
+      syncLabel.textContent = "Offline";
       document.body.classList.add("stopped");
       statusText.textContent = message;
       stopButton.disabled = true;
@@ -388,6 +391,11 @@
             ? "Feed paused"
             : "Waiting for camera " + cameraId + " · Check Terminal";
         });
+        // The Pi only starts streaming after both cameras report readiness.
+        syncLabel.textContent = syncEnabled ? "Waiting for both feeds" : "Sync off";
+        if (syncEnabled && liveCount === 2) {
+          syncLabel.textContent = "Software sync ready · Frame pairing pending";
+        }
         statusText.textContent =
           liveCount +
           " of 2 live  ·  __GEOMETRY__  ·  Target __TARGET__ fps each  ·  SSH";
