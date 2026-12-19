@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>Benpi · Live cameras</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #101315;
+      color: #f3f6f7;
+      font:
+        15px -apple-system,
+        BlinkMacSystemFont,
+        sans-serif;
+      margin: 0;
+    }
+    main {
+      padding: clamp(16px, 3.4vw, 66px);
+      max-width: 2400px;
+      margin: auto;
+    }
+    header,
+    footer,
+    .bar,
+    nav,
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header {
+      margin-bottom: 30px;
+    }
+    h1 {
+      font-size: clamp(24px, 3vw, 36px);
+      font-weight: 550;
+      letter-spacing: -0.04em;
+      margin: 6px 0;
+    }
+    small,
+    .rate {
+      font:
+        12px ui-monospace,
+        monospace;
+      color: #9eaeb5;
+      letter-spacing: 0.03em;
+    }
+    small {
+      color: #9fdcc5;
+      text-transform: uppercase;
+      letter-spacing: 0.14em;
+    }
+    .views {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .views.single {
+      grid-template-columns: minmax(0, 1fr);
+      max-width: calc((100vh - 260px) * 16 / 9);
+      margin: auto;
+    }
+    .views.single article:not(.selected) {
+      display: none;
+    }
+    article {
+      background: #1a2023;
+      border: 1px solid #323a3f;
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    .bar {
+      padding: 13px 16px;
+      font-weight: 550;
+    }
+    .video {
+      background: #080a0b;
+      aspect-ratio: 16/9;
+      position: relative;
+      display: grid;
+      place-items: center;
+      cursor: zoom-in;
+    }
+    .single .video {
+      cursor: zoom-out;
+    }
+    img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      position: absolute;
+      inset: 0;
+    }
+    .message {
+      z-index: 2;
+      background: #13191be6;
+      color: #ddd;
+      padding: 10px 16px;
+      border-radius: 6px;
+    }
+    .live .message {
+      display: none;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #ecaf68;
+      display: inline-block;
+      margin-right: 8px;
+    }
+    .live .dot {
+      background: #6de2b7;
+    }
+    button {
+      appearance: none;
+      cursor: pointer;
+      color: #e3eaed;
+      background: #20272b;
+      border: 1px solid #3a4449;
+      border-radius: 8px;
+      padding: 10px 15px;
+      font: inherit;
+      font-size: 14px;
+    }
+    button:hover {
+      background: #323b40;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    #stop {
+      border-color: #673d38;
+      color: #ffb9b0;
+      background: #351f1f;
+    }
+    footer {
+      font-size: 13px;
+      color: #9eaaaf;
+      margin-top: 18px;
+      line-height: 1.6;
+    }
+    #state {
+      color: #c5d5dc;
+    }
+    nav {
+      gap: 8px;
+    }
+    body.stopped .dot {
+      background: #717c80;
+    }
+    body.stopped img {
+      visibility: hidden;
+    }
+    @media (max-width: 760px) {
+      .views {
+        grid-template-columns: 1fr;
+      }
+      header {
+        margin-bottom: 16px;
+      }
+      .views.single {
+        max-width: 100%;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <div>
+        <small>Benpi &nbsp; / &nbsp; Raspberry Pi 5</small>
+        <h1>Live cameras</h1>
+      </div>
+      <nav>
+        <button id="full">Full screen</button>
+        <button id="stop">Stop cameras</button>
+      </nav>
+    </header>
+    <section class="views"></section>
+    <footer>
+      <span id="state">Connecting to cameras…</span
+      ><span>Preview only · No recording · Click a view to enlarge</span>
+    </footer>
+  </main>
+  <script>
+    const grid = document.querySelector(".views");
+    const fullscreenButton = document.getElementById("full");
+    const stopButton = document.getElementById("stop");
+    const statusText = document.getElementById("state");
+    let sessionEnded = false;
+    let failedStatusChecks = 0;
+
+    /** Build and return a camera panel connected to its own JPEG stream. */
+    function createCameraCard(cameraId) {
+      const card = document.createElement("article");
+      card.innerHTML = `
+        <div class="bar">
+          <span><span class="dot"></span>Camera ${cameraId}</span>
+          <span class="rate">Waiting</span>
+        </div>
+        <div class="video" role="button" tabindex="0"
+             aria-label="Enlarge or restore camera ${cameraId}">
+          <img alt="Camera ${cameraId}" src="${cameraId}.mjpg">
+          <span class="message">Waiting for video…</span>
+        </div>`;
+      const video = card.querySelector(".video");
+      // Toggle between this camera alone and both cameras side by side.
+      video.onclick = () => {
+        const enlarged = grid.classList.toggle("single");
+        card.classList.toggle("selected", enlarged);
+      };
+      // Let keyboard users enlarge the video with Enter or Space.
+      video.onkeydown = (event) => {
+        if (["Enter", " "].includes(event.key)) {
+          event.preventDefault();
+          video.click();
+        }
+      };
+      grid.append(card);
+      return card;
+    }
+
+    const cards = [0, 1].map(createCameraCard);
+
+    fullscreenButton.hidden = !document.fullscreenEnabled;
+    // Switch the viewer into or out of full screen.
+    fullscreenButton.onclick = () => {
+      if (document.fullscreenElement) {
+        document.exitFullscreen();
+      } else {
+        document.documentElement.requestFullscreen();
+      }
+    };
+    // Keep the button label correct even when Escape exits full screen.
+    document.onfullscreenchange = () => {
+      fullscreenButton.textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
+    };
+
+    /** Stop status updates and show why the session ended. */
+    function showDisconnected(message) {
+      sessionEnded = true;
+      document.body.classList.add("stopped");
+      statusText.textContent = message;
+      stopButton.disabled = true;
+      // Disconnect each image stream and clear its last frame rate.
+      cards.forEach((card) => {
+        card.classList.remove("live");
+        card.querySelector(".message").textContent = message;
+        card.querySelector(".rate").textContent = "Offline";
+        card.querySelector("img").removeAttribute("src");
+      });
+    }
+    // Ask the Mac to close the SSH session and release both cameras.
+    stopButton.onclick = async () => {
+      try {
+        const response = await fetch("stop", {
+          method: "POST",
+          headers: { "X-Viewer": "stop" },
+        });
+        if (!response.ok) throw Error();
+        showDisconnected("Cameras stopped");
+      } catch {
+        showDisconnected("Disconnected · Check Terminal");
+      }
+    };
+    /** Refresh the connection and frame rates once a second while video streams separately. */
+    async function refreshStatus() {
+      try {
+        const response = await fetch("stats", { cache: "no-store" });
+        const stats = await response.json();
+        if (sessionEnded) return;
+        failedStatusChecks = 0;
+        let liveCount = 0;
+        // Mark a feed as paused after two seconds without a frame.
+        stats.forEach((camera, cameraId) => {
+          const card = cards[cameraId];
+          const live = camera.frames > 0 && camera.age < 2;
+          if (live) liveCount++;
+          card.classList.toggle("live", live);
+          card.querySelector(".rate").textContent = live
+            ? camera.fps.toFixed(1) + " fps received"
+            : "No signal";
+          card.querySelector(".message").textContent = camera.frames
+            ? "Feed paused"
+            : "Waiting for camera " + cameraId + " · Check Terminal";
+        });
+        statusText.textContent =
+          liveCount +
+          " of 2 live  ·  __GEOMETRY__  ·  Target __TARGET__ fps each  ·  SSH";
+      } catch {
+        if (++failedStatusChecks > 2 && !sessionEnded)
+          showDisconnected("Connection lost · Restart the viewer");
+      }
+      if (!sessionEnded) setTimeout(refreshStatus, 1000);
+    }
+    refreshStatus();
+  </script>
+</html>
