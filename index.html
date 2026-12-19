@@ -446,7 +446,7 @@
         : "No accepted pairs in the last second";
       const percent = pairs.percent === null ? "—" : pairs.percent.toFixed(2) + "%";
       document.getElementById("pairTotals").textContent =
-        `Since limit change · ${percent} of frames paired · ${pairs.accepted} accepted pairs · ${pairs.rejected} rejected pairs · Unmatched frames C0 / C1: ${pairs.unmatched.join(" / ")}`;
+        `Since limit change · ${percent} of frames paired · ${pairs.accepted} accepted pairs · ${pairs.rejected} rejected pairs · Unmatched frames: ${pairs.unmatched[0] + pairs.unmatched[1]}`;
     }
 
     /** Refresh the connection and frame rates once a second while video streams separately. */
