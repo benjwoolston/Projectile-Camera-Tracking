@@ -28,6 +28,8 @@ The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates 
 
 Camera 1 starts first as the client. Camera 0 then starts as the timing server. The Pi waits up to 12 seconds for both cameras to report `SyncReady` before streaming. This confirms startup readiness.
 
+Both cameras share one Pi, so their IPv4 sync messages can stay on its loopback interface (`lo`) even when SSH uses IPv6. [setup-sync.sh](setup-sync.sh) installs a small systemd service on the Pi that restores the route for `239.255.255.250/32` at each boot. The route applies to all Pi traffic sent to that address.
+
 To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi sends full-resolution pixels only when the Mac requests a checkerboard capture.
 
 ### The browser displays the latest images
