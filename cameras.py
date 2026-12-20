@@ -11,10 +11,12 @@ import threading
 import time
 from contextlib import ExitStack
 
-# Each JPEG travels with the actual settings from the same camera request.
-# Camera ID, JPEG bytes, sensor time (ns), frame duration (µs), exposure (µs), focus (D), analogue gain, red and blue gains.
-FRAME_HEADER = struct.Struct("!BIQIIffff")
-STREAM_SIGNATURE = b"BENCAM04"
+# ID zero carries a preview JPEG. A positive capture ID carries a full BGR image.
+# Both include metadata from the very same camera request.
+# Camera ID, byte count, sensor time (ns), frame duration (µs), exposure (µs),
+# focus (D), analogue gain, red and blue gains, capture ID.
+FRAME_HEADER = struct.Struct("!BIQIIffffI")
+STREAM_SIGNATURE = b"BENCAM05"
 WIDTH, HEIGHT = 1536, 864
 PREVIEW_SIZE = (768, 432)
 FPS = 120
@@ -28,6 +30,7 @@ COLOUR_GAINS = None  # Automatic unless a fixed (red, blue) pair is supplied.
 
 output_lock = threading.Lock()
 stop_requested = threading.Event()
+snapshot_request = None
 
 
 def exposure_controls(auto, exposure, gain):
@@ -100,15 +103,32 @@ def send_packet(data):
                     continue
 
 
-def frame_header(camera_id, size, metadata):
+def frame_header(camera_id, size, metadata, snapshot=0):
     """Preserve missing readbacks as unavailable instead of reporting requested values."""
     red, blue = metadata.get("ColourGains", (-1, -1))
     return FRAME_HEADER.pack(
         camera_id, size, metadata.get("SensorTimestamp", 0),
         metadata.get("FrameDuration", 0), metadata.get("ExposureTime", 0),
         metadata.get("LensPosition", -1), metadata.get("AnalogueGain", -1),
-        red, blue,
+        red, blue, snapshot,
     )
+
+
+class SnapshotRequest:
+    """Collect both camera buffers before a large transfer can block either worker."""
+
+    def __init__(self, capture_id):
+        """Use a separate rendezvous for every attempt, including retries."""
+        self.capture_id = capture_id
+        self.ready = threading.Barrier(2)
+
+    def send(self, packet):
+        """Wait for the other worker to finish copying, then share the SSH link."""
+        try:
+            self.ready.wait(timeout=2)
+        except threading.BrokenBarrierError:
+            return  # The Mac times out if one camera is unavailable.
+        send_packet(packet)
 
 
 def forward_frames(camera, camera_id):
@@ -117,22 +137,33 @@ def forward_frames(camera, camera_id):
     try:
         from simplejpeg import encode_jpeg
 
+        last_capture = None
         while not stop_requested.is_set():
             request = camera.capture_request()
             try:
                 metadata = request.get_metadata()
-                image = request.make_array("lores")
+                # Read the shared trigger once. Each worker answers a request once.
+                trigger = snapshot_request
+                snapshot = trigger if trigger is not last_capture else None
+                image = request.make_array("main" if snapshot else "lores")
             finally:
                 request.release()
-            # Picamera2 RGB888 uses BGR byte order. Compress only for transport.
-            jpeg = encode_jpeg(image, quality=65, colorspace="BGR")
-            send_packet(frame_header(camera_id, len(jpeg), metadata) + jpeg)
+            # RGB888 has BGR byte order. Only the preview uses lossy compression.
+            if snapshot:
+                last_capture = snapshot
+                pixels = image.tobytes()
+                header = frame_header(camera_id, len(pixels), metadata, snapshot.capture_id)
+                snapshot.send(header + pixels)
+            else:
+                jpeg = encode_jpeg(image, quality=65, colorspace="BGR")
+                send_packet(frame_header(camera_id, len(jpeg), metadata) + jpeg)
     finally:
         stop_requested.set()
 
 
 def listen_for_controls(cameras):
     """Read newline-delimited settings from SSH until the Mac disconnects."""
+    global snapshot_request
     pending = b""
     while not stop_requested.is_set():
         readable, _, _ = select.select([sys.stdin], [], [], 0.25)
@@ -144,7 +175,11 @@ def listen_for_controls(cameras):
         pending += chunk
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
-            settings = exposure_controls(**json.loads(line))
+            command = json.loads(line)
+            if "capture" in command:
+                snapshot_request = SnapshotRequest(command["capture"])
+                continue
+            settings = exposure_controls(**command)
             for camera in cameras:
                 camera.set_controls(settings)
 

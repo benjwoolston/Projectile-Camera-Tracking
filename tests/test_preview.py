@@ -104,7 +104,7 @@ class PreviewTest(unittest.TestCase):
         handler.send = Mock()
         handler.send_error = Mock()
         for exposure, auto in [(500, False), (500, True), (9000, False)]:
-            body = json.dumps(dict(auto=auto, exposure=exposure, gain=4.5)).encode()
+            body = json.dumps({"auto": auto, "exposure": exposure, "gain": 4.5}).encode()
             handler.headers = {"Content-Length": str(len(body)), "X-Viewer": "controls"}
             handler.rfile = io.BytesIO(body)
             handler.do_POST()
@@ -230,6 +230,18 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(stats["pairs"]["latest"], 65)
         self.assertEqual(stats["pairs"]["percent"], 100)
         self.assertEqual([feed["frames"] for feed in stats["cameras"]], [1, 1])
+
+    def test_fresh_pair(self):
+        """Only a recent accepted pair can appear in the combined preview."""
+        pairs = main.StereoPairs()
+        pairs.add(0, 1000000, b"L", 1)
+        pairs.add(1, 1040000, b"R", 1.02)
+        with patch.object(main.time, "monotonic", return_value=1.1):
+            self.assertEqual([item[1] for item in pairs.fresh_pair()], [b"L", b"R"])
+        with patch.object(main.time, "monotonic", return_value=1.51):
+            self.assertIsNone(pairs.fresh_pair())
+        pairs.set_limit(25)
+        self.assertIsNone(pairs.fresh_pair())
 
     def test_live_threshold(self):
         """A live change resets pairing stats and keeps the next waiting frame."""

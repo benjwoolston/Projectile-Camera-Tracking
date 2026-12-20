@@ -1,0 +1,279 @@
+"""Exercise checkerboard capture and offline calibration with synthetic data."""
+
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import cameras
+import main
+
+try:
+    import cv2
+    import numpy as np
+
+    from calibration import (
+        CalibrationSession,
+        RectifiedPreview,
+        annotated_preview,
+        calculate_calibration,
+        order_corners,
+    )
+except ImportError:
+    cv2 = None
+
+
+def checkerboard(offset=0):
+    """Generate a flat eight-square board with a light border at capture resolution."""
+    image = np.full((864, 1536, 3), 245, np.uint8)
+    for row in range(8):
+        for col in range(8):
+            if (row + col) % 2 == 0:
+                x, y = 510 + offset + col * 60, 190 + row * 60
+                image[y : y + 60, x : x + 60] = 10
+    return image
+
+
+class CaptureTest(unittest.TestCase):
+    """Check the still-image protocol without a Pi."""
+
+    def test_full_resolution_request(self):
+        """A capture command reads the main buffer instead of encoding a preview."""
+        pair = [Mock(), Mock()]
+        for i, camera in enumerate(pair):
+            request = camera.capture_request.return_value
+            request.get_metadata.return_value = {"SensorTimestamp": 1000 + i}
+            request.make_array.return_value.tobytes.return_value = b"pixels"
+        stop = threading.Event()
+        with (
+            patch.dict(sys.modules, {"simplejpeg": Mock()}),
+            patch.object(cameras, "snapshot_request", None),
+            patch.object(cameras, "stop_requested", stop),
+            patch.object(
+                cameras, "send_packet", side_effect=lambda packet: stop.set()
+            ) as send,
+        ):
+            with (
+                patch.object(cameras.select, "select", return_value=([1], [], [])),
+                patch.object(cameras.os, "read", side_effect=[b'{"capture":5}\n', b""]),
+                patch.object(cameras.sys, "stdin", Mock()),
+            ):
+                cameras.listen_for_controls(pair)
+            threads = [
+                threading.Thread(target=cameras.forward_frames, args=(cam, i))
+                for i, cam in enumerate(pair)
+            ]
+            for worker in threads:
+                worker.start()
+            for worker in threads:
+                worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+        for i, camera in enumerate(pair):
+            request = camera.capture_request.return_value
+            request.make_array.assert_called_once_with("main")
+            request.release.assert_called_once()
+            header = cameras.frame_header(i, 6, {"SensorTimestamp": 1000 + i}, 5)
+            send.assert_any_call(header + b"pixels")
+
+    def test_retry_and_reverse_order(self):
+        """An over-limit pair and delayed packet cannot contaminate a fresh attempt."""
+        snapshots = main.Snapshots()
+
+        def respond(command):
+            """Return camera 1 first with an excessive skew on the first attempt."""
+            attempt = command["capture"]
+            if attempt == 2:
+                snapshots.inbox.put((1, 0, b"late", {"sensor_ns": 100}))
+            skew = 75001 if attempt == 1 else 75000
+            snapshots.inbox.put((attempt, 1, b"right", {"sensor_ns": 100 + skew}))
+            snapshots.inbox.put((attempt, 0, b"left", {"sensor_ns": 100}))
+
+        pair = snapshots.capture(respond, 75)
+        self.assertEqual(snapshots.request_id, 2)
+        self.assertEqual([frame[0] for frame in pair], [b"left", b"right"])
+
+
+@unittest.skipUnless(cv2, "Install the Mac requirements to test board detection")
+class BoardTest(unittest.TestCase):
+    """Verify capture, validation and storage of real pixel data."""
+
+    def setUp(self):
+        """Give each test an isolated calibration directory."""
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.board = CalibrationSession(root.name, 8, 8, 19)
+        self.left = checkerboard()
+        self.right = checkerboard(-90)
+        self.pair = [
+            (image.tobytes(), {"sensor_ns": 1000000 + i * 12000})
+            for i, image in enumerate((self.left, self.right))
+        ]
+
+    def test_new_session(self):
+        """New sessions preserve previous board data and reject invalid counts."""
+        root = self.board.folder.parent
+        new = CalibrationSession(root, 10, 7, 24.5)
+        self.assertNotEqual(self.board.folder, new.folder)
+        self.assertTrue((self.board.folder / "board.json").exists())
+        self.assertEqual(new.pattern, (9, 6))
+        with self.assertRaises(ValueError):
+            CalibrationSession(root, 2, 8, 19)
+        with self.assertRaises(ValueError):
+            CalibrationSession(root, 8, 8, 0)
+
+    def test_capture_pipeline(self):
+        """Decode SSH frames, save clean full-size PNGs and check corresponding corners."""
+        snapshots = main.Snapshots()
+        stream = cameras.STREAM_SIGNATURE + b"".join(
+            cameras.frame_header(
+                i, len(pixels), {"SensorTimestamp": meta["sensor_ns"]}, 1
+            )
+            + pixels
+            for i, (pixels, meta) in enumerate(self.pair)
+        )
+        with patch.object(main, "stop_requested", threading.Event()):
+            main.receive_frames(io.BytesIO(stream), None, snapshots)
+        self.assertEqual(self.board.save(snapshots.capture(Mock(), 75), 75), 12)
+        folder = self.board.folder / "pair-001"
+        board = json.loads((self.board.folder / "board.json").read_text())
+        self.assertEqual(board["square_mm"], 19)
+        self.assertEqual(board["inner_corners"], [7, 7])
+        record = json.loads((folder / "pair.json").read_text())
+        self.assertEqual(record["skew_us"], 12)
+        for i, original in enumerate([self.left, self.right]):
+            np.testing.assert_array_equal(
+                cv2.imread(str(folder / f"camera-{i}.png")), original
+            )
+            grid = np.array(record["cameras"][i]["corners"])
+            self.assertEqual(grid.shape, (7, 7, 2))
+            np.testing.assert_allclose(grid[0, 0], [569.5 - 90 * i, 249.5], atol=0.5)
+        with self.assertRaisesRegex(ValueError, "saved one"):
+            self.board.save(self.pair, 75)
+        self.assertEqual(self.board.count, 1)
+
+    def test_preview(self):
+        """The smaller JPEG still supports live detection and corner highlights."""
+        jpeg = cv2.imencode(".jpg", cv2.resize(self.left, cameras.PREVIEW_SIZE))[
+            1
+        ].tobytes()
+        self.assertTrue(annotated_preview(jpeg, self.board.pattern)["found"])
+
+    def test_rejections(self):
+        """Bad timing, a missing board and failed writes leave no partial pair."""
+        with self.assertRaisesRegex(ValueError, "Skew"):
+            self.board.save(self.pair, 10)
+        with self.assertRaisesRegex(ValueError, "Camera 1"):
+            self.board.save(
+                [self.pair[0], (bytes(self.right.nbytes), self.pair[1][1])], 75
+            )
+        with (
+            patch.object(cv2, "imwrite", side_effect=[True, False]),
+            self.assertRaises(OSError),
+        ):
+            self.board.save(self.pair, 75)
+        self.assertEqual(self.board.count, 0)
+        self.assertEqual(
+            list(self.board.folder.iterdir()), [self.board.folder / "board.json"]
+        )
+
+    def test_symmetry(self):
+        """All eight possible detector orderings give corresponding top-left origins."""
+        grid = np.indices((7, 7))[::-1].transpose(1, 2, 0).astype(float)
+        with self.assertRaisesRegex(ValueError, "horizontal"):
+            order_corners(grid @ np.array([[1, 1], [-1, 1]]))
+        for turns in range(4):
+            rotated = np.rot90(grid, turns)
+            for view in [rotated, rotated[::-1]]:
+                np.testing.assert_array_equal(order_corners(view), grid)
+
+
+@unittest.skipUnless(cv2, "Install the Mac requirements to test calibration")
+class OfflineTest(unittest.TestCase):
+    """Check the recovered camera geometry without hardware or private photos."""
+
+    def setUp(self):
+        """Create an empty session with non-square dimensions to check grid order."""
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.folder = CalibrationSession(root.name, 8, 6, 19).folder
+
+    def test_stereo_fit(self):
+        """Project known poses in millimetres and recover the baseline in metres."""
+        lens = np.array([[1600.0, 0, 768], [0, 1600.0, 432], [0, 0, 1]])
+        points = np.array([(19 * x, 19 * y, 0.0) for y in range(5) for x in range(7)])
+        for i in range(10):
+            rotation = np.array([0.35 * np.sin(i), 0.4 * np.cos(i), 0.04 * i])
+            cameras = []
+            for shift in (0, 180):
+                position = np.array([25.0 * i - 75 - shift, 12 * i - 100, 850 + 70 * i])
+                pixels, _ = cv2.projectPoints(points, rotation, position, lens, None)
+                cameras.append({"corners": pixels.reshape(5, 7, 2).tolist()})
+            path = self.folder / f"pair-{i + 1:03d}"
+            path.mkdir()
+            pair = {"cameras": cameras, "skew_us": -7, "limit_us": 75}
+            (path / "pair.json").write_text(json.dumps(pair))
+
+        calculate_calibration(self.folder)
+        report = json.loads((self.folder / "calibration.json").read_text())
+        self.assertEqual(report["pair_count"], 10)
+        self.assertEqual(len(report["pair_rms_px_by_camera"]), 10)
+        self.assertAlmostEqual(report["baseline_m"], 0.18, places=4)
+        np.testing.assert_allclose(
+            report["camera_1_position_in_0_m"], [0.18, 0, 0], atol=0.001
+        )
+        self.assertLess(report["stereo_rms_px"], 0.01)
+
+    def test_invalid_session(self):
+        """A missing or malformed capture must leave an existing solution intact."""
+        saved = self.folder / "calibration.json"
+        saved.write_text("previous calibration")
+        with self.assertRaisesRegex(ValueError, "three"):
+            calculate_calibration(self.folder)
+        bad = self.folder / "pair-001"
+        bad.mkdir()
+        pair = {"cameras": [{"corners": []}, {}], "skew_us": 0, "limit_us": 75}
+        (bad / "pair.json").write_text(json.dumps(pair))
+        with self.assertRaisesRegex(ValueError, "pair-001"):
+            calculate_calibration(self.folder)
+        self.assertEqual(saved.read_text(), "previous calibration")
+
+    def test_rectified_preview(self):
+        """A 20 px difference at calibration size needs a 10 px preview correction."""
+        path = self.folder / "calibration.json"
+        report = {
+            "board": json.loads((self.folder / "board.json").read_text()),
+            "baseline_m": 0.2,
+            "cameras": [
+                {
+                    "matrix": [[1600, 0, 768], [0, 1600, cy], [0, 0, 1]],
+                    "distortion": [0] * 5,
+                }
+                for cy in (432, 452)
+            ],
+            "rotation_0_to_1": np.eye(3).tolist(),
+            "translation_0_to_1_m": [-0.2, 0, 0],
+        }
+        path.write_text(json.dumps(report))
+        pair = []
+        for centre in [(430, 200), (320, 210)]:
+            marker = np.zeros((432, 768), np.uint8)
+            cv2.circle(marker, centre, 8, 255, -1)
+            pair.append((1, cv2.imencode(".jpg", marker)[1].tobytes(), 0))
+
+        preview = RectifiedPreview(path)
+        jpeg = preview.render(pair)
+        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE)
+        self.assertEqual(image.shape, (432, 1536))
+        left, right = [
+            np.argwhere(view > 128).mean(axis=0) for view in np.hsplit(image, 2)
+        ]
+        self.assertAlmostEqual(left[0], right[0], delta=0.5)
+        self.assertGreater(left[1] - right[1], 100)
+
+        report["board"]["rotation_deg"] = 0
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "orientation"):
+            RectifiedPreview(path)

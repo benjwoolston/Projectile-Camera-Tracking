@@ -1,23 +1,39 @@
-"""Local-only dual-camera viewer. Uses the system Python and OpenSSH."""
+"""Local dual-camera viewer with Mac-side calibration and stereo previews."""
 
 import argparse
-from collections import deque
-from dataclasses import dataclass, field
 import http.server
 import json
+import os
 import pathlib
+import queue
 import secrets
 import shlex
 import signal
-from statistics import median
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
+from collections import deque
+from dataclasses import dataclass, field
+from statistics import median
 
-from cameras import COLOUR_GAINS, EXPOSURE_US, GAIN, exposure_controls
-from cameras import FPS, SYNC_FPS, FRAME_HEADER, HEIGHT, PREVIEW_SIZE, STREAM_SIGNATURE, WIDTH
+from cameras import (
+    COLOUR_GAINS,
+    EXPOSURE_US,
+    FPS,
+    FRAME_HEADER,
+    GAIN,
+    HEIGHT,
+    PREVIEW_SIZE,
+    STREAM_SIGNATURE,
+    SYNC_FPS,
+    WIDTH,
+    exposure_controls,
+)
+
+# Keep OpenCV workers on the CPU to avoid concurrent OpenCL cache writes on macOS.
+os.environ.setdefault("OPENCV_OPENCL_RUNTIME", "disabled")
 
 ROOT = pathlib.Path(__file__).resolve().parent
 stop_requested = threading.Event()
@@ -116,9 +132,9 @@ class StereoPairs:
 
     def expire(self, now):
         """Bound memory during a stall and keep one second of accepted timing samples."""
-        for camera_id, queue in enumerate(self.pending):
-            while queue and (len(queue) > 16 or now - queue[0][2] > 0.25):
-                queue.popleft()
+        for camera_id, pending_frames in enumerate(self.pending):
+            while pending_frames and (len(pending_frames) > 16 or now - pending_frames[0][2] > 0.25):
+                pending_frames.popleft()
                 self.unmatched[camera_id] += 1
         while self.recent and now - self.recent[0][0] >= 1:
             self.recent.popleft()
@@ -149,6 +165,14 @@ class StereoPairs:
                 self.unmatched[older] += 1
         self.expire(now)
 
+    def fresh_pair(self):
+        """Take a reference under the lock so OpenCV can run without blocking capture."""
+        with frame_available:
+            pair = self.latest
+        if pair and time.monotonic() - min(frame[2] for frame in pair) <= 0.5:
+            return pair
+        return None
+
     def status(self, now):
         """Report recent absolute skew and totals at the current threshold, excluding pending frames."""
         self.expire(now)
@@ -167,12 +191,43 @@ class StereoPairs:
         }
 
 
+class Snapshots:
+    """Receive full-resolution frames separately from the independent JPEG previews."""
+
+    def __init__(self):
+        """Only one Mac capture request can run at a time."""
+        self.request_id = 0
+        self.inbox = queue.Queue()
+
+    def capture(self, send, limit_us):
+        """Retry fresh requests on timing misses, never combining different attempts."""
+        for _ in range(3):
+            self.request_id += 1
+            send({"capture": self.request_id})
+            frames = [None, None]
+            deadline = time.monotonic() + 8
+            while None in frames:
+                try:
+                    request_id, index, pixels, settings = self.inbox.get(
+                        timeout=max(0, deadline - time.monotonic())
+                    )
+                except queue.Empty:
+                    raise ValueError("Capture timed out. Check both camera feeds.") from None
+                if request_id == self.request_id:
+                    frames[index] = (pixels, settings)
+            left, right = (frame[1]["sensor_ns"] for frame in frames)
+            if not left or not right:
+                raise ValueError("Missing sensor timestamp. No pair saved.")
+            if abs(left - right) <= limit_us * 1000:
+                return frames
+        raise ValueError(f"No full-resolution pair within {limit_us} µs. Hold still and retry.")
+
+
 class ViewerHandler(http.server.BaseHTTPRequestHandler):
     """Serve the viewer page, camera feeds and controls on the Mac."""
 
     def log_message(self, *args):
         """Suppress routine HTTP logs so camera messages stay visible in Terminal."""
-        pass
 
     def handle(self):
         """Process a browser connection and ignore disconnects and timeouts."""
@@ -181,10 +236,12 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         except (ConnectionError, TimeoutError):
             pass
 
-    def send(self, content_type, data):
+    def send(self, content_type, data, status=200, stereo=None):
         """Send a single uncached response with its content type and byte count."""
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if stereo:
+            self.send_header("X-Stereo", json.dumps(stereo))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
@@ -192,10 +249,60 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_command(self, command):
+        """Write one complete JSON command to the Pi without interleaving requests."""
+        with self.server.control_lock:
+            self.server.control_pipe.write(json.dumps(command).encode() + b"\n")
+            self.server.control_pipe.flush()
+            if "capture" not in command:
+                self.server.settings = command
+
+    def calibration_request(self, action, data):
+        """Capture and calibrate a single checkerboard session on the Mac."""
+        server = self.server
+        if server.pairs is None:
+            return self.send_error(409)
+        if not server.calibration_lock.acquire(blocking=False):
+            return self.send("application/json", b'{"error":"Another board check is running. Retry."}')
+        try:
+            from calibration import CalibrationSession, annotated_preview
+
+            if action == "new-board":
+                server.board = CalibrationSession(ROOT / "calibration_data", **data)
+            board = server.board
+            if board is None or (action != "new-board" and data != board.folder.name):
+                raise ValueError("Start a new calibration session first.")
+            result = {"session": board.folder.name}
+            if action == "check-board":
+                pair = server.pairs.fresh_pair()
+                if not pair:
+                    raise ValueError("Waiting for a fresh matched preview.")
+                result["views"] = [annotated_preview(frame[1], board.pattern) for frame in pair]
+            if action == "capture":
+                limit = server.pairs.limit_us
+                frames = server.snapshots.capture(self.send_command, limit)
+                result["skew"] = board.save(frames, limit)
+            if action == "solve":
+                from calibration import calculate_calibration, calibration_summary
+
+                result["summary"] = calibration_summary(calculate_calibration(board.folder))
+                server.rectifier = None  # Rebuild the maps on the next rectified view.
+            result["count"] = board.count
+        except ImportError:
+            result = {"error": "OpenCV missing. Run .venv/bin/python main.py on the Mac."}
+        except (ValueError, TypeError, KeyError) as error:
+            result = {"error": str(error)}
+        except OSError as error:
+            result = {"error": f"Could not read or save calibration data. {error}"}
+        finally:
+            server.calibration_lock.release()
+        self.send("application/json", json.dumps(result).encode())
+
     def do_POST(self):
         """Accept only the local viewer's stop, pairing and camera control requests."""
         action = self.headers.get("X-Viewer")
-        if action not in ("controls", "threshold", "stop") or self.path != session_path + action:
+        board_actions = ("new-board", "check-board", "capture", "solve")
+        if action not in ("controls", "threshold", "stop", *board_actions) or self.path != session_path + action:
             return self.send_error(403)
         if action == "stop":
             self.send("text/plain", b"stopped")
@@ -207,6 +314,8 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             if not 0 < length <= 256:
                 return self.send_error(400)
             settings = json.loads(self.rfile.read(length))
+            if action in board_actions:
+                return self.calibration_request(action, settings)
             if action == "threshold":
                 if self.server.pairs is None:
                     return self.send_error(409)
@@ -218,13 +327,38 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             return self.send_error(400)
 
         try:
-            with self.server.control_lock:
-                self.server.control_pipe.write(json.dumps(settings).encode() + b"\n")
-                self.server.control_pipe.flush()
-                self.server.settings = settings
+            self.send_command(settings)
         except (OSError, ValueError):
             return self.send_error(503)
         self.send("text/plain", b"sent")
+
+    def rectified_preview(self):
+        """Serve one accepted pair from the latest solved session, on demand."""
+        if self.server.pairs is None:
+            return self.send("text/plain", b"Rectified view needs software sync.", 409)
+        try:
+            rectifier = self.server.rectifier
+            if rectifier is None:
+                from calibration import RectifiedPreview
+
+                paths = sorted((ROOT / "calibration_data").glob("*/calibration.json"))
+                if not paths:
+                    raise ValueError("Calculate a calibration first.")
+                rectifier = RectifiedPreview(paths[-1])
+                self.server.rectifier = rectifier
+            pair = self.server.pairs.fresh_pair()
+            if not pair:
+                return self.send("text/plain", b"", 204)
+            image = rectifier.render(pair)
+        except ImportError:
+            return self.send("text/plain", b"Run .venv/bin/python main.py on the Mac.", 409)
+        except (ValueError, TypeError, KeyError, OSError) as error:
+            return self.send("text/plain", f"Cannot rectify. {error}".encode(), 409)
+        self.send("image/jpeg", image, stereo={
+            "session": rectifier.session,
+            "baseline_mm": rectifier.baseline_mm,
+            "skew_us": abs(pair[0][0] - pair[1][0]) / 1000,
+        })
 
     def do_GET(self):
         """Route a request to the page, frame statistics or one camera stream."""
@@ -237,6 +371,8 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             return self.send("text/html; charset=utf-8", page)
         if resource == "stats":
             return self.send("application/json", json.dumps(status(self.server.pairs)).encode())
+        if resource == "rectified.jpg":
+            return self.rectified_preview()
         if resource not in ["0.mjpg", "1.mjpg"]:
             return self.send_error(404)
         self.stream_camera(int(resource[0]))
@@ -267,8 +403,8 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             )
 
 
-def receive_frames(ssh_output, pairs=None):
-    """Publish only complete JPEGs, keeping just the newest frame per camera."""
+def receive_frames(ssh_output, pairs=None, snapshots=None):
+    """Route preview JPEGs and requested BGR snapshots to separate consumers."""
     try:
         signature = ssh_output.read(len(STREAM_SIGNATURE))
         if signature != STREAM_SIGNATURE:
@@ -277,21 +413,18 @@ def receive_frames(ssh_output, pairs=None):
         print("Connected to benpi. Receiving both camera streams.", flush=True)
         while not stop_requested.is_set():
             # Both cameras share one SSH connection. The header identifies the
-            # camera and tells us exactly how many bytes to read for this JPEG.
+            # camera and tells us exactly how many bytes to read for this frame.
             header = ssh_output.read(FRAME_HEADER.size)
             if len(header) != FRAME_HEADER.size:
                 break
             (camera_id, size, sensor_ns, duration_us, exposure, focus,
-             gain, red, blue) = FRAME_HEADER.unpack(header)
+             gain, red, blue, capture_id) = FRAME_HEADER.unpack(header)
             if camera_id > 1 or not 4 <= size <= 8_000_000:
                 raise ValueError("Invalid video header")
             image = ssh_output.read(size)
             if len(image) != size:
                 break
-            if not (image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9")):
-                continue
-            feed = feeds[camera_id]
-            feed.publish(image, {
+            settings = {
                 "sensor_fps": 1_000_000 / duration_us if duration_us else None,
                 "sensor_ns": sensor_ns or None,
                 "exposure_us": exposure or None,
@@ -299,7 +432,15 @@ def receive_frames(ssh_output, pairs=None):
                 "gain": gain if gain > 0 else None,
                 "red": red if red > 0 else None,
                 "blue": blue if blue > 0 else None,
-            })
+            }
+            if capture_id:
+                if snapshots is not None:
+                    snapshots.inbox.put((capture_id, camera_id, image, settings))
+                continue
+            if not (image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9")):
+                continue
+            feed = feeds[camera_id]
+            feed.publish(image, settings)
             if pairs is not None:
                 with frame_available:
                     pairs.add(camera_id, sensor_ns, image, time.monotonic())
@@ -365,10 +506,16 @@ def run_viewer(server, options):
         ssh_command(options), stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
     server.pairs = None if options.no_sync else StereoPairs()
+    server.snapshots = Snapshots()
+    server.board = None
+    server.rectifier = None
+    server.calibration_lock = threading.Lock()
     server.control_pipe = ssh_process.stdin
     server.control_lock = threading.Lock()
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=receive_frames, args=(ssh_process.stdout, server.pairs), daemon=True).start()
+    threading.Thread(
+        target=receive_frames, args=(ssh_process.stdout, server.pairs, server.snapshots), daemon=True
+    ).start()
     try:
         # Wait for the first image before opening the browser.
         with frame_available:

@@ -1,0 +1,3 @@
+# Mac only. The Pi uses the existing Picamera2 and simplejpeg packages.
+numpy>=1.24,<3
+opencv-python>=4.8,<5

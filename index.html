@@ -60,6 +60,29 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 16px;
     }
+    .views[hidden] { display: none; }
+    #stereo .bar { display: grid; grid-template-columns: 1fr 1fr; }
+    #stereo .bar span:last-child { text-align: right; }
+    #stereoFrame {
+      position: relative;
+      background: #080a0b;
+      aspect-ratio: 32/9;
+      display: grid;
+      place-items: center;
+    }
+    #stereo canvas { position: absolute; width: 100%; height: 100%; }
+    #stereoFrame:has(canvas:not([hidden]))::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(#101315, #101315) center / 2px 100% no-repeat;
+    }
+    #stereoFrame.guides:has(canvas:not([hidden]))::after {
+      background: linear-gradient(#101315, #101315) center / 2px 100% no-repeat,
+        linear-gradient(#74ffcc99 1px, transparent 1px) 0 0 / 100% 12.5%;
+    }
+    #stereo .readings { overflow-wrap: anywhere; }
+    #stereo label { white-space: nowrap; accent-color: #74dbbd; }
     .views.single {
       grid-template-columns: minmax(0, 1fr);
       max-width: calc((100vh - 260px) * 16 / 9);
@@ -192,6 +215,40 @@
     #controls output { color: #9fdcc5; font-variant-numeric: tabular-nums; min-width: 5em; }
     #controls input[type=range] { width: clamp(120px, 16vw, 280px); }
     #controlError { color: #ffb9b0; }
+    #calibration {
+      margin-bottom: 18px;
+      padding: 18px;
+      background: #172421;
+      border: 1px solid #33554b;
+      border-radius: 14px;
+    }
+    #calibration h2 { margin: 0; font-size: 18px; }
+    #calibration p { font-size: 14px; color: #c1d0cb; margin: 8px 0; }
+    #calibration form { display: flex; align-items: end; flex-wrap: wrap; gap: 14px; }
+    #calibration label { color: #c1d0cb; font-size: 13px; }
+    #calibration input {
+      display: block;
+      margin-top: 5px;
+      width: 105px;
+      padding: 9px;
+      background: #101916;
+      color: white;
+      border: 1px solid #48645b;
+      border-radius: 6px;
+      font: inherit;
+    }
+    #capture, #calibrate[aria-expanded="true"], #rectify[aria-pressed="true"] {
+      background: #9fe7d0;
+      color: #10211d;
+      font-weight: 600;
+    }
+    #progress { accent-color: #74dbbd; width: 130px; }
+    #captureResult { display: block; margin-top: 12px; color: #9fe7d0; overflow-wrap: anywhere; }
+    #captureResult.error { color: #ffb9b0; }
+    .boardImage { display: none; }
+    .checking .boardImage[src] { display: block; }
+    .checking #controls, .checking #pairStats { display: none; }
+    .boardLabel { color: #9fe7d0; font-size: 13px; }
     #stop {
       border-color: #673d38;
       color: #ffb9b0;
@@ -234,11 +291,13 @@
         <h1>Live cameras</h1>
       </div>
       <nav>
+        <button id="rectify" aria-pressed="false" aria-controls="stereo">Rectified view</button>
+        <button id="calibrate" aria-expanded="false" aria-controls="calibration">Calibration</button>
         <button id="full">Full screen</button>
         <button id="stop">Stop cameras</button>
       </nav>
     </header>
-    <p>__EXPOSURE_MODE__ · Approx. 20 cm lens spacing · <span id="sync">Waiting for feeds</span> · Uncalibrated</p>
+    <p>__EXPOSURE_MODE__ · <span id="sync">Waiting for feeds</span> · <span id="viewMode">Original previews · Approx. 20 cm lens spacing</span></p>
     <fieldset id="controls">
       <legend>Both cameras</legend>
       <label><input id="auto" type="checkbox"> Auto exposure</label>
@@ -256,10 +315,42 @@
       <strong id="pairRate"></strong><span id="pairSkew"></span>
       <div id="pairTotals"></div>
     </section>
+    <section id="calibration" hidden>
+      <div class="row">
+        <h2>Checkerboard capture</h2>
+        <div class="row">
+          <progress id="progress" value="0" max="20" aria-label="Saved pairs"></progress>
+          <span id="pairCount">0 pairs · Target 20</span>
+        </div>
+      </div>
+      <p>Count every square, including the outside rows. Keep the board flat with a white border.</p>
+      <form id="boardForm">
+        <label>Squares across<input id="columns" type="number" min="4" max="30" value="8" required></label>
+        <label>Squares down<input id="rows" type="number" min="4" max="30" value="8" required></label>
+        <label>Square (mm)<input id="square" type="number" min="0.01" step="any" value="19" required></label>
+        <button id="newBoard">Start new calibration</button>
+        <button id="capture" type="button" disabled>Capture pair</button>
+        <button id="solve" type="button" disabled>Calculate calibration</button>
+      </form>
+      <p id="pattern"></p>
+      <p id="boardGuide">Each session has its own folder on the Mac. Earlier sessions are kept.</p>
+      <output id="captureResult" role="status"></output>
+    </section>
+    <article id="stereo" hidden>
+      <div class="bar"><span>Camera 0</span><span>Camera 1</span></div>
+      <div id="stereoFrame" class="guides">
+        <canvas hidden aria-label="Rectified camera 0 and camera 1"></canvas>
+        <span id="stereoMessage" role="status"></span>
+      </div>
+      <div class="row readings">
+        <span id="stereoInfo"></span>
+        <label><input id="guides" type="checkbox" checked> Alignment lines</label>
+      </div>
+    </article>
     <section class="views"></section>
     <footer>
       <span id="state">Connecting to cameras…</span
-      ><span>Preview only · No recording · Click a view to enlarge</span>
+      ><span>Live preview · No video recording<span id="zoomHint"> · Click a view to enlarge</span></span>
     </footer>
   </main>
   <script>
@@ -321,11 +412,13 @@
       card.innerHTML = `
         <div class="bar">
           <span><span class="dot"></span>Camera ${cameraId}</span>
+          <span class="boardLabel" hidden></span>
           <span class="rate">Waiting</span>
         </div>
         <div class="video" role="button" tabindex="0"
              aria-label="Enlarge or restore camera ${cameraId}">
           <img alt="Camera ${cameraId}" src="${cameraId}.mjpg">
+          <img class="boardImage" alt="Checkerboard corners for camera ${cameraId}">
           <span class="message">Waiting for video…</span>
         </div>
         <div class="readings">
@@ -360,6 +453,217 @@
 
     const cards = [0, 1].map(createCameraCard);
 
+    const rectify = document.getElementById("rectify");
+    const stereo = document.getElementById("stereo");
+    const canvas = stereo.querySelector("canvas");
+    const stereoInfo = document.getElementById("stereoInfo");
+    const stereoMessage = document.getElementById("stereoMessage");
+    let stereoTimer;
+    let loadingPair = false;
+
+    /** Hide the last pair when fresh matched frames stop arriving. */
+    function clearPair(message) {
+      canvas.hidden = true;
+      stereoInfo.textContent = "";
+      stereoMessage.textContent = message;
+    }
+
+    /** Display both halves together. A slow browser skips requests instead of queuing frames. */
+    async function drawPair() {
+      if (loadingPair || stereo.hidden || sessionEnded) return;
+      loadingPair = true;
+      try {
+        const response = await fetch("rectified.jpg");
+        if (response.status === 204) return clearPair("Waiting for a matched pair…");
+        if (!response.ok) throw Error(await response.text());
+        const info = JSON.parse(response.headers.get("X-Stereo"));
+        const image = await createImageBitmap(await response.blob());
+        if (canvas.width !== image.width || canvas.height !== image.height) {
+          canvas.width = image.width;
+          canvas.height = image.height;
+        }
+        canvas.getContext("2d").drawImage(image, 0, 0);
+        image.close();
+        if (stereo.hidden || sessionEnded) return;
+        canvas.hidden = false;
+        stereoMessage.textContent = "";
+        stereoInfo.textContent = `Spacing ${info.baseline_mm.toFixed(1)} mm · Skew ${info.skew_us.toFixed(1)} µs · Session ${info.session}`;
+      } catch (error) {
+        clearInterval(stereoTimer);
+        clearPair(error.message);
+      } finally {
+        loadingPair = false;
+      }
+    }
+
+    /** Switch between independent JPEG streams and one matched, rectified preview. */
+    function showStereo(enabled) {
+      clearInterval(stereoTimer);
+      grid.hidden = enabled;
+      stereo.hidden = !enabled;
+      rectify.setAttribute("aria-pressed", String(enabled));
+      rectify.textContent = enabled ? "Original views" : "Rectified view";
+      document.getElementById("viewMode").textContent = enabled
+        ? "Rectified pair · Display up to 30 fps" : "Original previews · Approx. 20 cm lens spacing";
+      document.getElementById("zoomHint").hidden = enabled;
+      cards.forEach((card, index) => {
+        const image = card.querySelector("img");
+        if (enabled) image.removeAttribute("src");
+        else image.src = index + ".mjpg";
+      });
+      if (enabled) {
+        clearPair("Loading calibration…");
+        stereoTimer = setInterval(drawPair, 1000 / 30);
+      }
+    }
+    rectify.disabled = !syncEnabled;
+    if (!syncEnabled) rectify.title = "Rectified view needs software sync";
+    rectify.onclick = () => showStereo(stereo.hidden);
+    document.getElementById("guides").onchange = event => {
+      document.getElementById("stereoFrame").classList.toggle("guides", event.target.checked);
+    };
+
+    const calibration = document.getElementById("calibration");
+    const calibrate = document.getElementById("calibrate");
+    const boardForm = document.getElementById("boardForm");
+    const newBoard = document.getElementById("newBoard");
+    const capture = document.getElementById("capture");
+    const solve = document.getElementById("solve");
+    const progress = document.getElementById("progress");
+    const pairCount = document.getElementById("pairCount");
+    const result = document.getElementById("captureResult");
+    const guide = document.getElementById("boardGuide");
+    const columns = document.getElementById("columns");
+    const rows = document.getElementById("rows");
+    const square = document.getElementById("square");
+    let boardSession = null;
+    let busy = false;
+    let checking = null;
+
+    /** Convert physical square counts to the interior grid used by OpenCV. */
+    function showPattern() {
+      const across = columns.valueAsNumber - 1;
+      const down = rows.valueAsNumber - 1;
+      document.getElementById("pattern").textContent = boardForm.checkValidity()
+        ? `${across} × ${down} inner corners · ${across * down} per camera · 1536 × 864 lossless PNG`
+        : "Enter the board dimensions.";
+    }
+    showPattern();
+    boardForm.oninput = showPattern;
+
+    /** Keep annotations attached to their own matched images, never to a later live frame. */
+    function showBoards(views) {
+      cards.forEach((card, index) => {
+        const image = card.querySelector(".boardImage");
+        const label = card.querySelector(".boardLabel");
+        label.hidden = !views;
+        if (!views) {
+          image.removeAttribute("src");
+          return;
+        }
+        image.src = "data:image/jpeg;base64," + views[index].image;
+        label.textContent = views[index].found ? "Corners found" : "Board not found";
+      });
+    }
+
+    /** Send a session action to the local Mac server. */
+    async function boardRequest(action, data) {
+      const response = await fetch(action, {
+        method: "POST", headers: {"X-Viewer": action}, body: JSON.stringify(data)
+      });
+      if (!response.ok) throw Error("Cannot reach the calibration session.");
+      const reply = await response.json();
+      if (reply.error) throw Error(reply.error);
+      return reply;
+    }
+
+    /** Check matched previews only while the calibration panel is open. */
+    async function checkBoard() {
+      if (busy || checking || !boardSession || calibration.hidden || sessionEnded) return;
+      checking = boardRequest("check-board", boardSession);
+      try {
+        const {views} = await checking;
+        if (calibration.hidden || sessionEnded) return;
+        showBoards(views);
+        guide.textContent = views.every(view => view.found)
+          ? "Board visible in both views. Hold still for capture. Vary position, distance and tilt between poses."
+          : "Show the whole board to both cameras. Capture checks again at full resolution.";
+      } catch (error) {
+        showBoards(null);
+        guide.textContent = error.message;
+      } finally {
+        checking = null;
+      }
+    }
+    setInterval(checkBoard, 600);
+
+    /** Pause live checks while capturing or calculating the current session. */
+    async function saveBoard(action) {
+      if (busy) return;
+      busy = true;
+      solve.disabled = capture.disabled = newBoard.disabled = calibrate.disabled = true;
+      result.classList.remove("error");
+      const start = action === "new-board";
+      result.textContent = action === "solve" ? "Calculating on the Mac…"
+        : start ? "Starting session…" : "Hold still · Checking full-resolution pair…";
+      const board = {columns: columns.valueAsNumber, rows: rows.valueAsNumber, square_mm: square.valueAsNumber};
+      try {
+        if (checking) await checking.catch(() => {});
+        const reply = await boardRequest(action, start ? board : boardSession);
+        if (reply.summary) {
+          result.textContent = `${reply.summary} Saved in calibration_data/${boardSession}/calibration.json`;
+          return;
+        }
+        boardSession = reply.session;
+        for (const input of boardForm.querySelectorAll("input")) input.disabled = true;
+        newBoard.textContent = "New session";
+        progress.value = reply.count;
+        const unit = reply.count === 1 ? "pair" : "pairs";
+        const target = reply.count >= 20 ? "Target reached" : "Target 20";
+        pairCount.textContent = `${reply.count} ${unit} · ${target}`;
+        const saved = start ? "Ready" : `Pair ${reply.count} saved · ${reply.skew.toFixed(1)} µs skew`;
+        result.textContent = `${saved} · calibration_data/${boardSession}`;
+        if (reply.count >= 20) result.textContent += " · Calculate calibration or add another pose.";
+      } catch (error) {
+        result.classList.add("error");
+        result.textContent = error.message;
+      } finally {
+        busy = false;
+        calibrate.disabled = newBoard.disabled = sessionEnded;
+        capture.disabled = !boardSession || sessionEnded;
+        solve.disabled = progress.value < 3 || sessionEnded;
+        checkBoard();
+      }
+    }
+
+    boardForm.onsubmit = event => {
+      event.preventDefault();
+      if (!boardSession) return saveBoard("new-board");
+      boardSession = null;
+      showBoards(null);
+      for (const input of boardForm.querySelectorAll("input")) input.disabled = false;
+      solve.disabled = capture.disabled = true;
+      newBoard.textContent = "Start new calibration";
+      progress.value = 0;
+      pairCount.textContent = "0 pairs · Target 20";
+      guide.textContent = "Previous photos are safe. Check your new board dimensions.";
+      result.textContent = "";
+    };
+    capture.onclick = () => saveBoard("capture");
+    solve.onclick = () => saveBoard("solve");
+    calibrate.disabled = !syncEnabled;
+    if (!syncEnabled) calibrate.title = "Calibration needs software sync";
+    calibrate.onclick = () => {
+      if (!stereo.hidden) showStereo(false);
+      calibration.hidden = !calibration.hidden;
+      rectify.disabled = !calibration.hidden;
+      document.body.classList.toggle("checking", !calibration.hidden);
+      calibrate.setAttribute("aria-expanded", String(!calibration.hidden));
+      calibrate.textContent = calibration.hidden ? "Calibration" : "Back to preview";
+      if (calibration.hidden) showBoards(null);
+      else checkBoard();
+    };
+
     fullscreenButton.hidden = !document.fullscreenEnabled;
     // Switch the viewer into or out of full screen.
     fullscreenButton.onclick = () => {
@@ -377,6 +681,11 @@
     /** Stop status updates and show why the session ended. */
     function showDisconnected(message) {
       sessionEnded = true;
+      clearInterval(stereoTimer);
+      clearPair(message);
+      rectify.disabled = true;
+      showBoards(null);
+      solve.disabled = calibrate.disabled = capture.disabled = newBoard.disabled = true;
       syncLabel.textContent = "Offline";
       document.getElementById("pairStats").hidden = true;
       document.body.classList.add("stopped");

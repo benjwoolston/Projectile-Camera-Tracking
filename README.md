@@ -4,7 +4,7 @@ The goal of this project is to track an orange ping-pong ball in 3D. A single ca
 
 The first step is to find out whether **both cameras can see the whole throw**. If the ball leaves one view halfway through its flight, we lose the second angle we need to estimate depth. This viewer puts both feeds side by side on a Mac so we can adjust the camera positions and check the overlap before collecting any data.
 
-The current version is a live preview. The Pi uses software synchronisation. The viewer pairs preview frames in memory. It doesn’t record video or track the ball yet.
+The Mac uses matched checkerboard photographs to calculate how the cameras are positioned relative to each other. The website shows either the original feeds or a rectified pair with matching horizontal guides. Video recording and ball tracking come later.
 
 ## How a frame gets from the Pi to the browser
 
@@ -28,7 +28,7 @@ The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates 
 
 Camera 1 starts first as the client. Camera 0 then starts as the timing server. The Pi waits up to 12 seconds for both cameras to report `SyncReady` before streaming. This confirms startup readiness.
 
-To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi releases the full-resolution frames without saving or transmitting them.
+To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi sends full-resolution pixels only when the Mac requests a checkerboard capture.
 
 ### The browser displays the latest images
 
@@ -43,3 +43,31 @@ The Mac compares sensor timestamps from the Pi. Each preview frame can be used o
 The website reports accepted pairs per second and the latest, median and maximum absolute timestamp difference for accepted pairs over the last second. The two live panels still update independently. The Mac keeps the latest matched preview pair separately.
 
 Changing the threshold resets pairing statistics, leaving camera streams and skipped-frame counts running. The viewer counts rejected pairs when the difference exceeds the selected threshold but stays below half a frame period. For larger gaps the older frame counts as unmatched. Missing timestamps and expired frames also count as unmatched. The paired percentage excludes frames still waiting for a partner and frames that never reached the Mac. Independent preview disables pairing.
+
+### Checkerboard capture
+
+The printed board has **8 × 8 squares**, each **19 mm** wide. The intersections inside the board form a **7 × 7 grid of 49 corners**. The Calibration panel accepts different board dimensions for future sessions.
+
+[calibration.py](calibration.py) uses OpenCV on the Mac to highlight corners on matched previews. These images help with positioning. **Capture pair** requests fresh 1536 × 864 images from both cameras. The Mac checks the sensor timestamps against the current pairing threshold and retries timing misses up to twice. The transfer can briefly slow the preview.
+
+Both full-resolution images must show the complete inner grid. The square pattern has no unique top-left corner, so the Mac orders corners by their position in the image. It rejects ambiguous orientations and near-duplicate poses. The progress indicator has a target of 20 varied poses. It measures the number of saved pairs, not calibration accuracy.
+
+Each new session creates a separate folder under `calibration_data/` on the Mac. The folder contains the board measurements and one directory per accepted pose. Each directory holds two unmarked, lossless PNGs, the image coordinates of the corners, camera settings, sensor timestamps and signed skew (camera 1 minus camera 0). Git ignores these local files.
+
+### Stereo calibration
+
+**Calculate calibration** and the offline version of [calibration.py](calibration.py) use the same OpenCV calculation. The saved corners and board measurements are enough to repeat it with the Pi switched off. Every pair in the selected session counts, including any beyond the target of 20.
+
+OpenCV fits both lenses and the relative camera positions together. The model assumes square pixels and estimates one radial distortion coefficient per lens. The measured square width sets the scale in metres. The approximate 20 cm spacing serves only as a comparison.
+
+The session’s `calibration.json` stores both camera matrices, distortion coefficients, rotation and translation from camera 0 to camera 1, and the distance between the lens centres. Camera 0 is the origin, with x pointing right, y down and z forward. The calibration belongs to that mounting arrangement, focus and image size.
+
+The RMS reprojection error measures how far the model's projected corners fall from their detected positions in pixels. The file includes errors for each camera and pose. A separate check at a known distance is needed to measure depth accuracy.
+
+### Rectified view
+
+The Mac loads the newest session with a saved `calibration.json`. It scales the lens matrices to the 768 × 432 previews and builds an OpenCV pixel map for each camera. These maps correct lens distortion and align the two views, cropping the edges to avoid blank borders.
+
+The website displays the most recent accepted pair as one side-by-side image. Matching features should sit on the same horizontal line. Their horizontal separation changes with depth. The alignment lines are optional, and the panel shows the session, lens spacing and timestamp difference for the displayed pair.
+
+The combined display requests up to 30 updates per second. Capture and pairing continue at their own rate. If no fresh pair arrives for half a second, the image clears. The original images and full-resolution calibration captures stay unchanged.
