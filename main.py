@@ -20,16 +20,17 @@ from statistics import median
 
 from cameras import (
     COLOUR_GAINS,
+    DEFAULT_FPS,
     EXPOSURE_US,
-    FPS,
+    FPS_OPTIONS,
     FRAME_HEADER,
     GAIN,
     HEIGHT,
     PREVIEW_SIZE,
     STREAM_SIGNATURE,
-    SYNC_FPS,
     WIDTH,
     exposure_controls,
+    rate_controls,
 )
 
 # Keep OpenCV workers on the CPU to avoid concurrent OpenCL cache writes on macOS.
@@ -47,20 +48,34 @@ class CameraFeed:
 
     latest_image: bytes = b""
     frame_count: int = 0
-    arrivals: deque = field(default_factory=lambda: deque(maxlen=FPS))
+    arrivals: deque = field(default_factory=lambda: deque(maxlen=max(FPS_OPTIONS)))
 
     skipped: int = 0
     compared_intervals: int = 0
     settings: dict = field(default_factory=dict)
 
+    waiting_fps: int = 0
+
+    def change_rate(self, fps):
+        """Discard old timing samples while keeping the browser stream open."""
+        self.waiting_fps = fps
+        self.arrivals.clear()
+        self.settings = {}
+        self.skipped = self.compared_intervals = 0
+
     def publish(self, image, settings):
         """Store a complete frame and wake browsers waiting for an update."""
         with frame_available:
+            # Old frames can still be in transit after a control change.
+            if self.waiting_fps and abs((settings.get("sensor_fps") or 0) - self.waiting_fps) <= 2:
+                self.arrivals.clear()
+                self.settings = {}
+                self.waiting_fps = 0
             # Sensor time reveals gaps even if SSH delivers several frames together.
             previous_ns = self.settings.get("sensor_ns")
             current_ns = settings.get("sensor_ns")
             sensor_fps = self.settings.get("sensor_fps")
-            if previous_ns and current_ns and current_ns > previous_ns and sensor_fps:
+            if not self.waiting_fps and previous_ns and current_ns and current_ns > previous_ns and sensor_fps:
                 periods = (current_ns - previous_ns) * sensor_fps / 1e9
                 self.skipped += max(0, round(periods) - 1)
                 self.compared_intervals += 1
@@ -83,6 +98,7 @@ class CameraFeed:
             mb_per_s = payload / elapsed / 1_000_000
         return {
             "frames": self.frame_count,
+            "changing": bool(self.waiting_fps),
             "fps": round(fps, 1),
             "age": age,
             "mb_per_s": round(mb_per_s, 2),
@@ -105,25 +121,35 @@ def status(pairs=None):
 
 
 MIN_LIMIT_US = 25
-DEFAULT_LIMIT_US = 75
+DEFAULT_LIMIT_US = 50
 MAX_LIMIT_US = 200
 
 
 class StereoPairs:
     """Match ordered streams once per frame, keeping only the latest accepted JPEG pair."""
 
-    def __init__(self):
+    def __init__(self, fps=DEFAULT_FPS):
         """Keep small queues for uneven delivery over SSH."""
+        self.limit_us = DEFAULT_LIMIT_US
+        self.change_rate(fps)
+
+    def change_rate(self, fps):
+        """Start a new timing window without changing the user's skew limit."""
+        self.half_period_ns = 500_000_000 / fps
         self.pending = [deque(), deque()]
-        self.set_limit(DEFAULT_LIMIT_US)
+        self.reset_stats()
 
     def set_limit(self, limit_us):
         """Start fresh statistics at a new threshold without losing queued frames."""
         if type(limit_us) is not int or not MIN_LIMIT_US <= limit_us <= MAX_LIMIT_US:
             raise ValueError("Invalid pairing threshold")
-        if getattr(self, "limit_us", None) == limit_us:
+        if self.limit_us == limit_us:
             return
         self.limit_us = limit_us
+        self.reset_stats()
+
+    def reset_stats(self):
+        """Forget pairs and counters from the previous settings."""
         self.latest = None
         self.accepted = 0
         self.rejected = 0
@@ -153,7 +179,7 @@ class StereoPairs:
                 self.latest = (left.popleft(), right.popleft())
                 self.accepted += 1
                 self.recent.append((now, abs(delta_ns) / 1000))
-            elif abs(delta_ns) < 500_000_000 / SYNC_FPS:
+            elif abs(delta_ns) < self.half_period_ns:
                 # Same nominal frame period, but too far apart to use.
                 left.popleft()
                 right.popleft()
@@ -254,7 +280,14 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         with self.server.control_lock:
             self.server.control_pipe.write(json.dumps(command).encode() + b"\n")
             self.server.control_pipe.flush()
-            if "capture" not in command:
+            if "fps" in command:
+                with frame_available:
+                    self.server.fps = command["fps"]
+                    for feed in feeds:
+                        feed.change_rate(self.server.fps)
+                    if self.server.pairs is not None:
+                        self.server.pairs.change_rate(self.server.fps)
+            elif "capture" not in command:
                 self.server.settings = command
 
     def calibration_request(self, action, data):
@@ -265,6 +298,8 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         if not server.calibration_lock.acquire(blocking=False):
             return self.send("application/json", b'{"error":"Another check is running. Retry."}')
         try:
+            if action in ("capture", "measure") and any(feed.waiting_fps for feed in feeds):
+                raise ValueError("Wait for both cameras to reach the selected rate.")
             if action == "measure":
                 from ball import measure_ball
 
@@ -312,7 +347,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         """Accept only the local viewer's stop, pairing and camera control requests."""
         action = self.headers.get("X-Viewer")
         board_actions = ("new-board", "check-board", "capture", "solve", "measure")
-        if action not in ("controls", "threshold", "stop", *board_actions) or self.path != session_path + action:
+        if action not in ("controls", "fps", "threshold", "stop", *board_actions) or self.path != session_path + action:
             return self.send_error(403)
         if action == "stop":
             self.send("text/plain", b"stopped")
@@ -332,7 +367,11 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 with frame_available:
                     self.server.pairs.set_limit(settings)
                 return self.send("text/plain", b"updated")
-            exposure_controls(**settings)
+            if action == "fps":
+                rate_controls(settings)
+                settings = {"fps": settings}
+            else:
+                exposure_controls(**settings)
         except (TypeError, ValueError):
             return self.send_error(400)
 
@@ -376,11 +415,13 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             return self.send_error(404)
         resource = self.path[len(session_path) :]
         if resource == "":
-            settings = json.dumps(self.server.settings).encode()
+            settings = json.dumps(dict(self.server.settings, fps=self.server.fps)).encode()
             page = self.server.page.replace(b"__CONTROLS__", settings)
             return self.send("text/html; charset=utf-8", page)
         if resource == "stats":
-            return self.send("application/json", json.dumps(status(self.server.pairs)).encode())
+            stats = status(self.server.pairs)
+            stats["fps"] = self.server.fps
+            return self.send("application/json", json.dumps(stats).encode())
         if resource == "rectified.jpg":
             return self.rectified_preview()
         if resource not in ["0.mjpg", "1.mjpg"]:
@@ -450,9 +491,9 @@ def receive_frames(ssh_output, pairs=None, snapshots=None):
             if not (image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9")):
                 continue
             feed = feeds[camera_id]
-            feed.publish(image, settings)
-            if pairs is not None:
-                with frame_available:
+            with frame_available:
+                feed.publish(image, settings)
+                if pairs is not None and not feed.waiting_fps:
                     pairs.add(camera_id, sensor_ns, image, time.monotonic())
             if feed.frame_count == 1:
                 print(f"Camera {camera_id} is live.", flush=True)
@@ -464,7 +505,8 @@ def parse_options(argv=None):
     """Read the browser and SSH login options from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--auto-exposure", action="store_true", help="Automatically adjust exposure and gain at startup")
-    parser.add_argument("--no-sync", action="store_true", help="Preview independently at 120 fps")
+    parser.add_argument("--no-sync", action="store_true", help="Preview independently without pairing")
+    parser.add_argument("--fps", type=int, choices=FPS_OPTIONS, default=DEFAULT_FPS, help="Initial rate for both cameras")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--batch", action="store_true", help="Disable SSH prompts")
     return parser.parse_args(argv)
@@ -488,7 +530,7 @@ def ssh_command(options):
     if options.batch:
         args += ["-o", "BatchMode=yes"]
     script = (ROOT / "cameras.py").read_text()
-    script += f"\nstream(auto_exposure={options.auto_exposure}, sync={not options.no_sync})\n"
+    script += f"\nstream(auto_exposure={options.auto_exposure}, sync={not options.no_sync}, fps={options.fps})\n"
     return args + ["benpi", "python3 -u -c " + shlex.quote(script)]
 
 
@@ -515,7 +557,7 @@ def run_viewer(server, options):
     ssh_process = subprocess.Popen(
         ssh_command(options), stdin=subprocess.PIPE, stdout=subprocess.PIPE
     )
-    server.pairs = None if options.no_sync else StereoPairs()
+    server.pairs = None if options.no_sync else StereoPairs(options.fps)
     server.snapshots = Snapshots()
     server.board = None
     server.rectifier = None
@@ -550,8 +592,7 @@ def main():
     options = parse_options()
     geometry = f"Sensor {WIDTH} × {HEIGHT} · Preview {PREVIEW_SIZE[0]} × {PREVIEW_SIZE[1]}"
     page = (ROOT / "index.html").read_text()
-    target = FPS if options.no_sync else SYNC_FPS
-    page = page.replace("__GEOMETRY__", geometry).replace("__TARGET__", str(target))
+    page = page.replace("__GEOMETRY__", geometry).replace("__FPS_OPTIONS__", json.dumps(FPS_OPTIONS))
     page = page.replace("__SYNC_ENABLED__", json.dumps(not options.no_sync))
 
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
@@ -559,6 +600,7 @@ def main():
 
     # Let macOS pick a free port. Only this Mac can access the viewer.
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ViewerHandler) as server:
+        server.fps = options.fps
         server.settings = {"auto": options.auto_exposure, "exposure": EXPOSURE_US, "gain": GAIN}
         mode = "Auto white balance" if COLOUR_GAINS is None else "Manual white balance"
         server.page = page.replace("__EXPOSURE_MODE__", mode).encode()

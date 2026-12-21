@@ -27,7 +27,7 @@ class PreviewTest(unittest.TestCase):
                 self.assertEqual(config["main"]["size"], (1536, 864))
                 self.assertEqual(config["lores"]["size"], (768, 432))
                 controls = config["controls"]
-                self.assertEqual(controls["FrameRate"], 110)
+                self.assertEqual(controls["FrameRate"], 100)
                 modes = libcamera.controls.rpi.SyncModeEnum
                 self.assertEqual(controls["SyncMode"], (modes.Server, modes.Client)[index])
                 self.assertEqual(controls["AfMode"], libcamera.controls.AfModeEnum.Manual)
@@ -67,12 +67,12 @@ class PreviewTest(unittest.TestCase):
                 cameras.check_sync_network()
 
     def test_independent_preview(self):
-        """The previous 120 fps preview works without software sync controls."""
+        """Independent preview defaults to 100 fps without software sync controls."""
         camera = Mock()
         with patch.dict(sys.modules, {"libcamera": Mock()}):
             cameras.configure(camera, 0, sync=False)
         settings = camera.create_video_configuration.call_args.kwargs["controls"]
-        self.assertEqual(settings["FrameRate"], 120)
+        self.assertEqual(settings["FrameRate"], 100)
         self.assertNotIn("SyncMode", settings)
         options = main.parse_options(["--no-sync"])
         self.assertIn("sync=False", main.ssh_command(options)[-1])
@@ -93,7 +93,69 @@ class PreviewTest(unittest.TestCase):
         self.assertNotIn("ExposureTime", settings)
         self.assertNotIn("AnalogueGain", settings)
         options = main.parse_options(["--auto-exposure"])
-        self.assertIn("stream(auto_exposure=True, sync=True)", main.ssh_command(options)[-1])
+        self.assertIn("stream(auto_exposure=True, sync=True, fps=100)", main.ssh_command(options)[-1])
+
+    def test_lighting_rates(self):
+        """Both cameras and the pairing window follow the selected rate."""
+        for fps in cameras.FPS_OPTIONS:
+            options = main.parse_options(["--fps", str(fps)])
+            self.assertIn(f"sync=True, fps={fps})", main.ssh_command(options)[-1])
+            with patch.dict(sys.modules, {"libcamera": Mock()}):
+                for index in (0, 1):
+                    camera = Mock()
+                    cameras.configure(camera, index, fps=options.fps)
+                    settings = camera.create_video_configuration.call_args.kwargs["controls"]
+                    self.assertEqual(settings["FrameRate"], fps)
+                    self.assertIn("SyncMode", settings)
+            pairs = main.StereoPairs(options.fps)
+            pairs.add(0, 1, b"L", 0)
+            pairs.add(1, 1 + 490_000_000 // fps, b"R", 0.01)
+            self.assertEqual(pairs.rejected, 1)
+
+    def test_live_rate(self):
+        """Route a live change through SSH and start fresh timing on sensor readback."""
+        pairs = main.StereoPairs()
+        pairs.set_limit(50)
+        pairs.add(0, 1000, b"L", 0)
+        pairs.add(1, 2000, b"R", 0)
+        pairs.add(0, 3000, b"pending", 0)
+        feeds = [main.CameraFeed(), main.CameraFeed()]
+        server = Mock(control_pipe=io.BytesIO(), control_lock=threading.Lock(),
+                      pairs=pairs, settings={"auto": False, "exposure": 500, "gain": 4})
+        handler = main.ViewerHandler.__new__(main.ViewerHandler)
+        handler.server = server
+        handler.path = main.session_path + "fps"
+        handler.send = Mock()
+        handler.send_error = Mock()
+        with patch.object(main, "feeds", feeds):
+            for body in (b"121", b"true", b"110"):
+                handler.headers = {"Content-Length": str(len(body)), "X-Viewer": "fps"}
+                handler.rfile = io.BytesIO(body)
+                handler.do_POST()
+        self.assertEqual(handler.send_error.call_args_list, [call(400), call(400)])
+        self.assertEqual(server.settings["exposure"], 500)
+        self.assertEqual(server.fps, 110)
+        self.assertEqual(pairs.limit_us, 50)
+        self.assertFalse(any(pairs.pending))
+        self.assertIsNone(pairs.latest)
+        self.assertEqual(pairs.accepted, 0)
+        self.assertEqual(pairs.half_period_ns, 500_000_000 / 110)
+        for feed in feeds:
+            feed.publish(b"old", {"sensor_fps": 100, "sensor_ns": 1})
+            self.assertTrue(feed.waiting_fps)
+            feed.publish(b"new", {"sensor_fps": 110.1, "sensor_ns": 90000001})
+            self.assertFalse(feed.waiting_fps)
+            self.assertEqual(len(feed.arrivals), 1)
+            self.assertEqual(feed.skipped, 0)
+
+        cameras_on_pi = [Mock(), Mock()]
+        payload = server.control_pipe.getvalue()
+        with patch.object(cameras.select, "select", return_value=([1], [], [])), patch.object(
+            cameras.os, "read", side_effect=[payload, b""]
+        ), patch.object(cameras.sys, "stdin", Mock()):
+            cameras.listen_for_controls(cameras_on_pi)
+        for camera in cameras_on_pi:
+            camera.set_controls.assert_called_once_with({"FrameRate": 110})
 
     def test_shared_controls(self):
         """Route manual and automatic browser changes to both camera handles."""
@@ -183,17 +245,17 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual([feed.latest_image for feed in feeds], images)
 
     def test_pair_limit(self):
-        """Match either arrival order, including 75 µs but excluding 75 µs plus 1 ns."""
+        """Match either arrival order, including 50 µs but excluding 50 µs plus 1 ns."""
         pairs = main.StereoPairs()
-        for index, delta in enumerate([75000, -25000, 75001]):
+        for index, delta in enumerate([50000, -25000, 50001]):
             timestamp = 10000000 * (index + 1)
             pairs.add(1, timestamp + delta, b"right", 0.1)
             pairs.add(0, timestamp, b"left", 0.2)
         stats = pairs.status(0.3)
         self.assertEqual(stats["rate"], 2)
         self.assertEqual(stats["latest"], 25)
-        self.assertEqual(stats["median"], 50)
-        self.assertEqual(stats["maximum"], 75)
+        self.assertEqual(stats["median"], 37.5)
+        self.assertEqual(stats["maximum"], 50)
         self.assertEqual(stats["rejected"], 1)
         self.assertAlmostEqual(stats["percent"], 200 / 3)
         self.assertEqual(pairs.latest[0][0], 20000000)
@@ -219,7 +281,7 @@ class PreviewTest(unittest.TestCase):
         pairs = main.StereoPairs()
         jpeg = b"\xff\xd8test\xff\xd9"
         data = cameras.STREAM_SIGNATURE + b"".join(
-            cameras.frame_header(i, len(jpeg), {"SensorTimestamp": 1000000 + i * 65000})
+            cameras.frame_header(i, len(jpeg), {"SensorTimestamp": 1000000 + i * 45000})
             + jpeg for i in (1, 0)
         )
         with patch.object(main, "feeds", [main.CameraFeed(), main.CameraFeed()]), patch.object(
@@ -227,7 +289,7 @@ class PreviewTest(unittest.TestCase):
         ):
             main.receive_frames(io.BytesIO(data), pairs)
             stats = json.loads(json.dumps(main.status(pairs)))
-        self.assertEqual(stats["pairs"]["latest"], 65)
+        self.assertEqual(stats["pairs"]["latest"], 45)
         self.assertEqual(stats["pairs"]["percent"], 100)
         self.assertEqual([feed["frames"] for feed in stats["cameras"]], [1, 1])
 

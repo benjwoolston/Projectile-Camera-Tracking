@@ -24,13 +24,21 @@ Camera 1 ─┘                                      └─ Camera 1 view
 
 ### The Pi streams both views
 
-The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 110 fps** per camera. This leaves room for the client to shorten frames while adjusting its timing, as described in [Raspberry Pi’s software sync guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#software-camera-synchronisation). The independent preview still targets 120 fps.
+The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 100 fps** per camera. This leaves room for the client to shorten frames while adjusting its timing, as described in [Raspberry Pi’s software sync guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#software-camera-synchronisation). Both modes default to 100 fps. At 120 fps there is less room for sync corrections.
 
 Camera 1 starts first as the client. Camera 0 then starts as the timing server. The Pi waits up to 12 seconds for both cameras to report `SyncReady` before streaming. This confirms startup readiness.
+
+The frame rate menu changes both cameras together from 50 to 120 fps in steps of 10. The optional `--fps` argument sets the starting value.
 
 Both cameras share one Pi, so their IPv4 sync messages can stay on its loopback interface (`lo`) even when SSH uses IPv6. [setup-sync.sh](setup-sync.sh) installs a small systemd service on the Pi that restores the route for `239.255.255.250/32` at each boot. The route applies to all Pi traffic sent to that address.
 
 To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi sends full-resolution pixels only for checkerboard captures and stationary ball measurements.
+
+### Why we use a floodlight and 100 fps
+
+The floodlight puts more light on the orange ball so both cameras can use shorter exposures. This reduces motion blur and helps the detector pick out the ball’s edge.
+
+We changed the default from 110 to **100 fps** for synchronised capture. A floodlight on a 50 Hz supply can pulse twice per mains cycle, giving 100 light pulses per second. At 100 fps, each frame starts about 10 ms after the previous one, matching that pulse interval. This can reduce the strobe effect. The cameras synchronise with each other independently of the light, so some flicker or horizontal banding may remain.
 
 ### The browser displays the latest images
 
@@ -40,15 +48,17 @@ The viewer has shared exposure and gain controls. In automatic mode, each camera
 
 ### How the Mac pairs frames
 
-The Mac compares sensor timestamps from the Pi. Each preview frame can be used once. A pair is accepted when its absolute timestamp difference is within the live threshold of **25–200 µs** (default 75 µs). The red section marks 25–50 µs. At 8 m/s the ball travels 0.6 mm in 75 µs. This is a timing tolerance, not a guarantee of 3D accuracy.
+The Mac compares sensor timestamps from the Pi. Each preview frame can be used once. A pair is accepted when its absolute timestamp difference is within the live threshold of **25–200 µs** (default 50 µs). The red section marks 25–50 µs. At 8 m/s the ball travels 0.4 mm in 50 µs. This is a timing tolerance, not a guarantee of 3D accuracy.
 
 The website reports accepted pairs per second and the latest, median and maximum absolute timestamp difference for accepted pairs over the last second. The two live panels still update independently. The Mac keeps the latest matched preview pair separately.
+
+Changing the rate clears queued pairs and starts fresh timing, throughput and skipped-frame measurements. The skew limit stays the same. The lens calibration still applies while focus, crop and camera positions remain fixed.
 
 Changing the threshold resets pairing statistics, leaving camera streams and skipped-frame counts running. The viewer counts rejected pairs when the difference exceeds the selected threshold but stays below half a frame period. For larger gaps the older frame counts as unmatched. Missing timestamps and expired frames also count as unmatched. The paired percentage excludes frames still waiting for a partner and frames that never reached the Mac. Independent preview disables pairing.
 
 ### Checkerboard capture
 
-The printed board has **8 × 8 squares**, each **19 mm** wide. The intersections inside the board form a **7 × 7 grid of 49 corners**. The Calibration panel accepts different board dimensions for future sessions.
+New sessions default to **8 × 8 squares**, each **25 mm** wide. Existing sessions retain their recorded square size. The intersections inside the board form a **7 × 7 grid of 49 corners**. The Calibration panel accepts different board dimensions for future sessions.
 
 [calibration.py](calibration.py) uses OpenCV on the Mac to highlight corners on matched previews. These images help with positioning. **Capture pair** requests fresh 1536 × 864 images from both cameras. The Mac checks the sensor timestamps against the current pairing threshold and retries timing misses up to twice. The transfer can briefly slow the preview.
 
@@ -78,8 +88,14 @@ The combined display requests up to 30 updates per second. Capture and pairing c
 
 **Measure ball** requests a fresh 1536 × 864 pair within the selected timing threshold. On the Mac, [ball.py](ball.py) finds a single round orange region in each frame, corrects the centre coordinates for lens distortion and triangulates the position in metres relative to camera 0. It checks that the centres agree with the stereo geometry and that the apparent size is plausible for a 40 mm ball.
 
-The detector smooths colour noise and looks for a strongly saturated orange centre. It adjusts the brightness cutoff for each image to keep the shaded edge of the ball while excluding darker reflections.
+The detector smooths colour noise and looks for a strongly saturated ball. It accepts bright yellow highlights from the floodlight when part of the ball is still orange. It adjusts the brightness cutoff for each image to keep the shaded edge of the ball while excluding darker reflections.
+
+The green outline shows a circle fitted to the visible outer rim. The fit ignores points well inside the rim, where a shadow or reflection can cut into the orange region. The cross marks the fitted centre used for triangulation.
 
 The rectified display freezes with a cross on each detected centre, even when a measurement fails. If either centre is missing or the projected position misses either centre by more than two full-resolution pixels, the viewer explains why it withheld the reading.
 
 X points right, Y down and Z forward. The optional known depth is measured along camera 0’s forward axis to the plane through the ball’s centre. The signed error is the measured Z minus that reference, in millimetres. The reference only affects the comparison. The website discards the reading when live preview resumes.
+
+### Current depth measurements
+
+Across 14 captures of the stationary ball at roughly 70 cm, the measured depth ranged from 704.4 to 706.4 mm. The readings varied by **up to about 2 mm**. This measures repeatability at one position. Establishing absolute depth error requires comparison with an independently measured distance.

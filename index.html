@@ -226,6 +226,8 @@
     #controls label { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     #controls output { color: #9fdcc5; font-variant-numeric: tabular-nums; min-width: 5em; }
     #controls input[type=range] { width: clamp(120px, 16vw, 280px); }
+    #fps { color-scheme: dark; padding: 6px; font: inherit; border-radius: 6px; }
+    #rateNote { font-size: 13px; color: #9fdcc5; }
     #controlError { color: #ffb9b0; }
     #calibration {
       margin-bottom: 18px;
@@ -312,6 +314,10 @@
     <p>__EXPOSURE_MODE__ · <span id="sync">Waiting for feeds</span> · <span id="viewMode">Original previews · Approx. 20 cm lens spacing</span></p>
     <fieldset id="controls">
       <legend>Both cameras</legend>
+      <div>
+        <label>Frame rate <select id="fps" aria-describedby="rateNote"></select></label>
+        <div id="rateNote">Try 100 fps for a 50 Hz floodlight.</div>
+      </div>
       <label><input id="auto" type="checkbox"> Auto exposure</label>
       <label>Exposure <input id="exposure" type="range" min="100" max="8000" step="1">
         <output id="shutterValue"></output></label>
@@ -321,7 +327,7 @@
     </fieldset>
     <section id="pairStats" hidden aria-label="Stereo preview timing">
       <label>Pairing threshold
-        <input id="threshold" type="range" min="25" max="200" step="1" value="75">
+        <input id="threshold" type="range" min="25" max="200" step="1" value="50">
         <output id="limitValue" for="threshold"></output>
       </label>
       <strong id="pairRate"></strong><span id="pairSkew"></span>
@@ -339,7 +345,7 @@
       <form id="boardForm">
         <label>Squares across<input id="columns" type="number" min="4" max="30" value="8" required></label>
         <label>Squares down<input id="rows" type="number" min="4" max="30" value="8" required></label>
-        <label>Square (mm)<input id="square" type="number" min="0.01" step="any" value="19" required></label>
+        <label>Square (mm)<input id="square" type="number" min="0.01" step="any" value="25" required></label>
         <button id="newBoard">Start new calibration</button>
         <button id="capture" type="button" disabled>Capture pair</button>
         <button id="solve" type="button" disabled>Calculate calibration</button>
@@ -388,6 +394,9 @@
     const gain = document.getElementById("gain");
     const controlError = document.getElementById("controlError");
     const initial = __CONTROLS__;
+    const fps = document.getElementById("fps");
+    for (const rate of __FPS_OPTIONS__) fps.add(new Option(rate + " fps", rate));
+    fps.value = initial.fps;
     auto.checked = initial.auto;
     exposure.value = initial.exposure;
     gain.value = initial.gain;
@@ -422,7 +431,26 @@
       }
       sending = false;
     }
-    controls.oninput = sendControls;
+    controls.oninput = event => {
+      if (event.target !== fps) sendControls();
+    };
+    /** Change the rate alone, preserving manual settings and the current calibration. */
+    fps.onchange = async () => {
+      fps.disabled = true;
+      try {
+        const response = await fetch("fps", {
+          method: "POST", headers: {"X-Viewer": "fps"}, body: fps.value
+        });
+        if (!response.ok) throw Error();
+        if (!stereo.hidden) resumeLive();
+        controlError.textContent = "";
+        document.getElementById("pairStats").hidden = true;
+      } catch {
+        controlError.textContent = "Frame rate change failed. Check the target below.";
+      } finally {
+        fps.disabled = false;
+      }
+    };
     displayControls();
 
     /** Build and return a camera panel connected to its own JPEG stream. */
@@ -535,7 +563,7 @@
       if (measure.disabled) return;
       paused = true;
       const reference = depth.valueAsNumber;
-      measure.disabled = rectify.disabled = calibrate.disabled = depth.disabled = true;
+      fps.disabled = measure.disabled = rectify.disabled = calibrate.disabled = depth.disabled = true;
       resume.hidden = true;
       ballResult.classList.remove("error");
       ballResult.textContent = "Hold still · Checking full-resolution images…";
@@ -568,7 +596,7 @@
         ballResult.classList.add("error");
         ballResult.textContent = error.message;
       } finally {
-        rectify.disabled = calibrate.disabled = sessionEnded;
+        fps.disabled = rectify.disabled = calibrate.disabled = sessionEnded;
         depth.disabled = paused || sessionEnded;
       }
     };
@@ -844,7 +872,7 @@
         : "No accepted pairs in the last second";
       const percent = pairs.percent === null ? "—" : pairs.percent.toFixed(2) + "%";
       document.getElementById("pairTotals").textContent =
-        `Since limit change · ${percent} of frames paired · ${pairs.accepted} accepted pairs · ${pairs.rejected} rejected pairs · Unmatched frames: ${pairs.unmatched[0] + pairs.unmatched[1]}`;
+        `Since rate or limit change · ${percent} of frames paired · ${pairs.accepted} accepted pairs · ${pairs.rejected} rejected pairs · Unmatched frames: ${pairs.unmatched[0] + pairs.unmatched[1]}`;
     }
 
     /** Refresh the connection and frame rates once a second while video streams separately. */
@@ -854,12 +882,13 @@
         const stats = await response.json();
         if (sessionEnded) return;
         failedStatusChecks = 0;
+        if (!fps.disabled && Number(fps.value) !== stats.fps) fps.value = stats.fps;
         let liveCount = 0;
         // Mark a feed as paused after two seconds without a frame.
         displayPairs(stats.pairs);
         stats.cameras.forEach((camera, cameraId) => {
           const card = cards[cameraId];
-          const live = camera.frames > 0 && camera.age < 2;
+          const live = camera.age !== null && camera.age < 2;
           if (live) liveCount++;
           // Start manual adjustment near the current automatic exposure.
           if (live && auto.checked && cameraId === 0 && camera.exposure_us && camera.gain) {
@@ -869,7 +898,7 @@
           }
           card.querySelector(".settings").textContent = live ? describeSettings(camera) : "No live data";
           card.querySelector(".transfer").textContent =
-            `${camera.mb_per_s.toFixed(2)} MB/s JPEG · Est. skipped since start: ${camera.skipped ?? "—"}`;
+            `${camera.mb_per_s.toFixed(2)} MB/s JPEG · Est. skipped at this rate: ${camera.skipped ?? "—"}`;
           card.classList.toggle("live", live);
           card.querySelector(".rate").textContent = live
             ? `Sensor ≈ ${camera.sensor_fps?.toFixed(1) ?? "—"} fps · Received ${camera.fps.toFixed(1)} fps`
@@ -880,12 +909,14 @@
         });
         // The Pi only starts streaming after both cameras report readiness.
         syncLabel.textContent = syncEnabled ? "Waiting for both feeds" : "Sync off";
-        if (syncEnabled && liveCount === 2) {
-          syncLabel.textContent = "Software sync ready";
+        if (stats.cameras.some(camera => camera.changing)) {
+          syncLabel.textContent = `Waiting for both sensors to reach ${stats.fps} fps`;
+        } else if (syncEnabled && liveCount === 2) {
+          syncLabel.textContent = stats.pairs.rate ? "Software sync · Receiving pairs" : "Waiting for matched pairs";
         }
         statusText.textContent =
           liveCount +
-          " of 2 live  ·  __GEOMETRY__  ·  Target __TARGET__ fps each  ·  SSH";
+          ` of 2 live  ·  __GEOMETRY__  ·  Target ${stats.fps} fps each  ·  SSH`;
       } catch {
         if (++failedStatusChecks > 2 && !sessionEnded)
           showDisconnected("Connection lost · Restart the viewer");

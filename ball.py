@@ -9,23 +9,45 @@ import numpy as np
 from cameras import HEIGHT, PREVIEW_SIZE, WIDTH
 
 
+def fit_circle(contour, origin, radius):
+    """Fit the visible rim while ignoring inward cuts from shadows or glare."""
+    # Work relative to the enclosing circle to keep the coordinates small.
+    points = contour.reshape(-1, 2) - origin
+    distance = np.linalg.norm(points, axis=1)
+    rim = points[distance >= radius - max(2, 0.12 * radius)]
+    if len(rim) < 0.6 * len(points):
+        return None
+    # x² + y² = 2*cx*x + 2*cy*y + (r² - cx² - cy²)
+    system = np.column_stack((2 * rim, np.ones(len(rim))))
+    squared = np.sum(rim**2, axis=1)
+    fit, _, rank, _ = np.linalg.lstsq(system, squared, rcond=None)
+    if rank < 3:
+        return None
+    centre = fit[:2]
+    fitted_radius = np.mean(np.linalg.norm(rim - centre, axis=1))
+    return centre + origin, float(fitted_radius)
+
+
 def find_ball(image, camera):
     """Return the centre and radius in pixels of one complete, round orange region."""
     # Smooth sensor noise before deciding the hue of dark pixels. The shaded
     # side stays strongly saturated, while the floor is a much weaker orange.
     smooth = cv2.GaussianBlur(image, (5, 5), 1.2)
     hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (4, 140, 30), (24, 255, 255))
+    orange_mask = cv2.inRange(hsv, (4, 140, 30), (24, 255, 255))
+    # The floodlight can clip the red channel and turn the centre yellow.
+    highlights = cv2.inRange(hsv, (25, 100, 200), (31, 255, 255))
+    mask = cv2.bitwise_or(orange_mask, highlights)
     # A dim reflection can join the ball to the table. Follow changes in
     # exposure, ignoring isolated bright pixels and limiting the cutoff.
     brightness = hsv[:, :, 2]
-    orange = brightness[mask != 0]
+    orange = brightness[orange_mask != 0]
     if orange.size:
         cutoff = min(65, 0.42 * np.percentile(orange, 99))
         mask[brightness < cutoff] = 0
     mask = cv2.medianBlur(mask, 5)
     height, width = mask.shape
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     candidates = []
     for contour in contours:
         area = cv2.contourArea(contour)
@@ -34,8 +56,14 @@ def find_ball(image, camera):
         x, y, w, h = cv2.boundingRect(contour)
         if x == 0 or y == 0 or x + w >= width or y + h >= height:
             continue
-        _, radius = cv2.minEnclosingCircle(contour)
+        origin, radius = cv2.minEnclosingCircle(contour)
         if area < 0.75 * math.pi * radius**2:
+            continue
+        # Count only orange pixels inside the outline, excluding nearby objects.
+        inside = np.zeros((h, w), np.uint8)
+        cv2.drawContours(inside, [contour], 0, 255, -1, offset=(-x, -y))
+        orange_region = orange_mask[y : y + h, x : x + w]
+        if cv2.countNonZero(orange_region & inside) < 0.05 * area:
             continue
         # Keep the shaded rim, but require a distinct orange core. This
         # excludes small round patches of wood and dark camera noise.
@@ -43,9 +71,9 @@ def find_ball(image, camera):
         _, saturation, value = np.median(core, axis=(0, 1))
         if saturation < 175 or value < 42:
             continue
-        moments = cv2.moments(contour)
-        centre = np.array([moments["m10"], moments["m01"]]) / moments["m00"]
-        candidates.append((centre, radius))
+        circle = fit_circle(contour, origin, radius)
+        if circle is not None:
+            candidates.append(circle)
     if not candidates:
         raise ValueError(
             f"Camera {camera} cannot see a complete orange ball. Check lighting and framing."
@@ -100,7 +128,7 @@ def measure_ball(frames, calibration):
             centre, radius = find_ball(image, camera)
             detections.append((centre, radius))
             marker = tuple(np.rint(centre).astype(int))
-            cv2.circle(image, marker, round(radius) + 5, (100, 255, 150), 3)
+            cv2.circle(image, marker, round(radius), (100, 255, 150), 3)
             cv2.drawMarker(image, marker, (0, 0, 0), cv2.MARKER_CROSS, 21, 5)
             cv2.drawMarker(image, marker, (255, 255, 255), cv2.MARKER_CROSS, 21, 2)
         except ValueError as error:

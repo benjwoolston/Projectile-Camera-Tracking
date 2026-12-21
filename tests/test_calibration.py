@@ -338,6 +338,27 @@ class BallTest(unittest.TestCase):
                 np.testing.assert_allclose(centre, [140, 105], atol=2)
                 self.assertAlmostEqual(radius, 42, delta=3)
 
+    def test_shadowed_rim(self):
+        """The visible arc should locate the centre even if the bottom is dark."""
+        image = np.zeros((200, 200, 3), np.uint8)
+        cv2.circle(image, (100, 100), 42, (0, 120, 250), -1)
+        image[125:] = 0
+        centre, radius = find_ball(image, 0)
+        np.testing.assert_allclose(centre, [100, 100], atol=1)
+        self.assertAlmostEqual(radius, 42, delta=1)
+
+    def test_floodlight_highlights(self):
+        """Recover the orange rim around a clipped centre and reject plain yellow."""
+        hsv = np.zeros((200, 200, 3), np.uint8)
+        cv2.circle(hsv, (100, 100), 50, (22, 245, 190), -1)
+        cv2.circle(hsv, (100, 100), 46, (30, 240, 255), -1)
+        centre, radius = find_ball(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR), 0)
+        np.testing.assert_allclose(centre, [100, 100], atol=1)
+        self.assertAlmostEqual(radius, 50, delta=2)
+        cv2.circle(hsv, (100, 100), 50, (30, 240, 255), -1)
+        with self.assertRaisesRegex(ValueError, "complete"):
+            find_ball(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR), 0)
+
     def test_missing_ball(self):
         """Identify the failed camera and still mark the other camera's detection."""
         frames = self.pair()

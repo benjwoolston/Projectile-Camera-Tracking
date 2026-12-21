@@ -19,8 +19,8 @@ FRAME_HEADER = struct.Struct("!BIQIIffffI")
 STREAM_SIGNATURE = b"BENCAM05"
 WIDTH, HEIGHT = 1536, 864
 PREVIEW_SIZE = (768, 432)
-FPS = 120
-SYNC_FPS = 110  # The client needs room to shorten frames to catch up.
+FPS_OPTIONS = tuple(range(50, 121, 10))
+DEFAULT_FPS = 100
 
 # Starting values for this rig. Tune focus separately for cameras 0 and 1.
 FOCUS = (0.5, 0.5)
@@ -31,6 +31,13 @@ COLOUR_GAINS = None  # Automatic unless a fixed (red, blue) pair is supplied.
 output_lock = threading.Lock()
 stop_requested = threading.Event()
 snapshot_request = None
+
+
+def rate_controls(fps):
+    """Validate the same frame rate on the Mac and Pi."""
+    if type(fps) is not int or fps not in FPS_OPTIONS:
+        raise ValueError("Unsupported frame rate")
+    return {"FrameRate": fps}
 
 
 def exposure_controls(auto, exposure, gain):
@@ -44,10 +51,10 @@ def exposure_controls(auto, exposure, gain):
     return {"AeEnable": False, "ExposureTime": exposure, "AnalogueGain": float(gain)}
 
 
-def camera_controls(camera_id, manual_focus, auto_exposure=False):
+def camera_controls(camera_id, manual_focus, auto_exposure=False, fps=DEFAULT_FPS):
     """Set white balance independently of exposure and keep focus fixed."""
     settings = {
-        "FrameRate": FPS,
+        **rate_controls(fps),
         "AfMode": manual_focus,
         "LensPosition": FOCUS[camera_id],
         **exposure_controls(auto_exposure, EXPOSURE_US, GAIN),
@@ -58,17 +65,16 @@ def camera_controls(camera_id, manual_focus, auto_exposure=False):
     return settings
 
 
-def configure(camera, camera_id, auto_exposure=False, sync=True):
+def configure(camera, camera_id, auto_exposure=False, sync=True, fps=DEFAULT_FPS):
     """Rotate the upside-down mounts and select the same sensor crop on both cameras."""
     from libcamera import Transform, controls
 
-    settings = camera_controls(camera_id, controls.AfModeEnum.Manual, auto_exposure)
+    settings = camera_controls(camera_id, controls.AfModeEnum.Manual, auto_exposure, fps)
     if sync:
         try:
             modes = controls.rpi.SyncModeEnum
         except AttributeError as error:
             raise RuntimeError("Camera software lacks sync support. Try --no-sync.") from error
-        settings["FrameRate"] = SYNC_FPS
         settings["SyncMode"] = modes.Server if camera_id == 0 else modes.Client
 
     config = camera.create_video_configuration(
@@ -179,7 +185,7 @@ def listen_for_controls(cameras):
             if "capture" in command:
                 snapshot_request = SnapshotRequest(command["capture"])
                 continue
-            settings = exposure_controls(**command)
+            settings = rate_controls(**command) if "fps" in command else exposure_controls(**command)
             for camera in cameras:
                 camera.set_controls(settings)
 
@@ -235,7 +241,7 @@ def check_sync_network():
         ) from error
 
 
-def stream(auto_exposure=False, sync=True):
+def stream(auto_exposure=False, sync=True, fps=DEFAULT_FPS):
     """Run one preview worker per camera and close both cameras when SSH disconnects."""
     from picamera2 import Picamera2
 
@@ -252,7 +258,7 @@ def stream(auto_exposure=False, sync=True):
             cleanup.callback(camera.close)
             cameras.append(camera)
         for camera_id, camera in enumerate(cameras):
-            configure(camera, camera_id, auto_exposure, sync)
+            configure(camera, camera_id, auto_exposure, sync, fps)
         start_cameras(cameras, sync)
         if stop_requested.is_set():
             return
