@@ -293,14 +293,14 @@ class RectifiedPreview:
         # Resizing also shifts the pixel centres by half a pixel at each scale.
         offset = (scale - 1) / 2
         resize = np.array([[scale, 0, offset], [0, scale, offset], [0, 0, 1]])
-        lenses = []
+        self.lenses = []
         for camera in report["cameras"]:
-            matrix = resize @ np.asarray(camera["matrix"], float)
+            matrix = np.asarray(camera["matrix"], float)
             distortion = np.asarray(camera["distortion"], float)
             if matrix.shape != (3, 3) or distortion.shape != (5,):
                 raise ValueError("Invalid lens parameters in calibration.json.")
-            lenses.append((matrix, distortion))
-        left, right = lenses
+            self.lenses.append((matrix, distortion))
+        left, right = [(resize @ k, d) for k, d in self.lenses]
         rotation = np.asarray(report["rotation_0_to_1"], float)
         translation = np.asarray(report["translation_0_to_1_m"], float)
         if (
@@ -309,6 +309,8 @@ class RectifiedPreview:
             or abs(translation[0]) <= abs(translation[1])
         ):
             raise ValueError("This view requires horizontally spaced cameras.")
+        # Full-resolution measurements use the original camera 0 coordinate system.
+        self.projections = (np.eye(3, 4), np.column_stack((rotation, translation)))
         try:
             # Crop to valid pixels so the two views have no empty borders.
             r0, r1, p0, p1, *_ = cv2.stereoRectify(
@@ -325,12 +327,20 @@ class RectifiedPreview:
 
     def render(self, pair):
         """Rectify both JPEGs and return one image so the halves change together."""
-        views = []
-        for (_, jpeg, _), maps in zip(pair, self.maps):
+        images = []
+        for _, jpeg, _ in pair:
             image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
             if image is None or image.shape[1::-1] != PREVIEW_SIZE:
                 raise ValueError("Invalid preview image or size.")
-            views.append(cv2.remap(image, *maps, cv2.INTER_LINEAR))
+            images.append(image)
+        return self.combine(images)
+
+    def combine(self, images):
+        """Apply the same display maps to live previews and marked measurement images."""
+        views = [
+            cv2.remap(image, *maps, cv2.INTER_LINEAR)
+            for image, maps in zip(images, self.maps)
+        ]
         combined = np.hstack(views)
         _, jpeg = cv2.imencode(".jpg", combined, [cv2.IMWRITE_JPEG_QUALITY, 90])
         return jpeg.tobytes()

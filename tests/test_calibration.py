@@ -15,6 +15,7 @@ try:
     import cv2
     import numpy as np
 
+    from ball import find_ball, measure_ball
     from calibration import (
         CalibrationSession,
         RectifiedPreview,
@@ -277,3 +278,88 @@ class OfflineTest(unittest.TestCase):
         path.write_text(json.dumps(report))
         with self.assertRaisesRegex(ValueError, "orientation"):
             RectifiedPreview(path)
+
+
+@unittest.skipUnless(cv2, "Install the Mac requirements to test ball measurements")
+class BallTest(unittest.TestCase):
+    """Check full-size measurements using a known 20 cm stereo rig."""
+
+    def setUp(self):
+        """Set up parallel cameras with a focal length of 1600 pixels."""
+        lens = (np.array([[1600.0, 0, 768], [0, 1600.0, 432], [0, 0, 1]]), np.zeros(5))
+        left = np.eye(3, 4)
+        right = left.copy()
+        right[0, 3] = -0.2
+        self.rig = Mock(lenses=[lens, lens], projections=[left, right])
+        self.rig.combine.return_value = b"preview"
+
+    def pair(self, right=(688, 472), radius=16):
+        """Draw one orange ball per full-size frame with controllable disparity."""
+        frames = []
+        for i, centre in enumerate([(848, 472), right]):
+            image = np.zeros((864, 1536, 3), np.uint8)
+            cv2.circle(image, centre, radius, (0, 125, 255), -1)
+            frames.append((image.tobytes(), {"sensor_ns": 100000 + i * 25000}))
+        return frames
+
+    def test_stationary_ball(self):
+        """Recover metres, axis directions and capture skew before display resizing."""
+        result = measure_ball(self.pair(), self.rig)
+        np.testing.assert_allclose(result["xyz"], [0.1, 0.05, 2], atol=0.001)
+        self.assertEqual(result["skew_us"], 25)
+        views = self.rig.combine.call_args.args[0]
+        self.assertEqual([v.shape for v in views], [(432, 768, 3)] * 2)
+
+    def test_bad_matches(self):
+        """Reject unreliable depth but keep the captured images for inspection."""
+        for reason, frames in [
+            ("behind", self.pair(right=(980, 472))),
+            ("disagree", self.pair(right=(688, 490))),
+            ("size", self.pair(radius=35)),
+        ]:
+            with self.subTest(reason=reason):
+                result = measure_ball(frames, self.rig)
+                self.assertIsNone(result["xyz"])
+                self.assertIn(reason, result["warning"])
+                self.assertTrue(result["image"])
+
+    def test_shadow_and_reflection(self):
+        """Separate a shaded orange sphere from a warm floor and a dim reflection."""
+        hsv = np.full((240, 320, 3), (15, 68, 92), dtype=np.uint8)
+        cv2.ellipse(hsv, (140, 166), (32, 21), 0, 0, 360, (13, 165, 36), -1)
+        cv2.circle(hsv, (140, 105), 42, (14, 215, 80), -1)
+        hsv[63:148, :, 2] = np.linspace(116, 50, 85, dtype=np.uint8)[:, None]
+        image = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        noise = np.random.default_rng(8).normal(0, 5, image.shape)
+        for exposure in (0.8, 1.0, 1.5):
+            with self.subTest(exposure=exposure):
+                sample = np.clip(image * exposure + noise, 0, 255).astype(np.uint8)
+                centre, radius = find_ball(sample, 0)
+                np.testing.assert_allclose(centre, [140, 105], atol=2)
+                self.assertAlmostEqual(radius, 42, delta=3)
+
+    def test_missing_ball(self):
+        """Identify the failed camera and still mark the other camera's detection."""
+        frames = self.pair()
+        pixels, metadata = frames[0]
+        frames[0] = (bytes(len(pixels)), metadata)
+        result = measure_ball(frames, self.rig)
+        self.assertIsNone(result["xyz"])
+        self.assertIn("Camera 0", result["warning"])
+        self.assertNotIn("Camera 1", result["warning"])
+        left, right = self.rig.combine.call_args.args[0]
+        self.assertFalse(left.any())
+        self.assertTrue(right[:, :, 0].any())
+
+    def test_unclear_detections(self):
+        """Require a single complete ball in each frame."""
+        image = np.zeros((864, 1536, 3), np.uint8)
+        with self.assertRaisesRegex(ValueError, "complete"):
+            find_ball(image, 0)
+        cv2.circle(image, (0, 320), 22, (0, 125, 255), -1)
+        with self.assertRaisesRegex(ValueError, "complete"):
+            find_ball(image, 0)
+        for x in (220, 480):
+            cv2.circle(image, (x, 320), 22, (0, 125, 255), -1)
+        with self.assertRaisesRegex(ValueError, "multiple"):
+            find_ball(image, 0)

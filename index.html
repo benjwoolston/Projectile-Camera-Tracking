@@ -83,6 +83,18 @@
     }
     #stereo .readings { overflow-wrap: anywhere; }
     #stereo label { white-space: nowrap; accent-color: #74dbbd; }
+    #ballForm { padding: 14px 16px 0; justify-content: flex-start; }
+    #depth {
+      background: #101916;
+      color: white;
+      border: 1px solid #48645b;
+      border-radius: 6px;
+      padding: 9px;
+      width: 110px;
+      font: inherit;
+    }
+    #ballResult { color: #9fe7d0; font-variant-numeric: tabular-nums; }
+    #ballResult.error { color: #ffb9b0; }
     .views.single {
       grid-template-columns: minmax(0, 1fr);
       max-width: calc((100vh - 260px) * 16 / 9);
@@ -337,6 +349,13 @@
       <output id="captureResult" role="status"></output>
     </section>
     <article id="stereo" hidden>
+      <form class="row" id="ballForm">
+        <label>Known depth (m) <input id="depth" type="number" step="any" min="0.001" placeholder="Optional"></label>
+        <button id="measure" disabled>Measure ball</button>
+        <button id="resume" type="button" hidden>Resume live</button>
+        <output id="ballResult" role="status"></output>
+      </form>
+      <div class="readings">Hold one orange ball still. Measure straight forward from Camera 0 to the depth of the ball’s centre. X points right, Y down and Z forward.</div>
       <div class="bar"><span>Camera 0</span><span>Camera 1</span></div>
       <div id="stereoFrame" class="guides">
         <canvas hidden aria-label="Rectified camera 0 and camera 1"></canvas>
@@ -458,11 +477,18 @@
     const canvas = stereo.querySelector("canvas");
     const stereoInfo = document.getElementById("stereoInfo");
     const stereoMessage = document.getElementById("stereoMessage");
+    const measure = document.getElementById("measure");
+    const depth = document.getElementById("depth");
+    const resume = document.getElementById("resume");
+    const ballResult = document.getElementById("ballResult");
     let stereoTimer;
     let loadingPair = false;
+    let stereoSession = null;
+    let paused = false;
 
     /** Hide the last pair when fresh matched frames stop arriving. */
     function clearPair(message) {
+      measure.disabled = true;
       canvas.hidden = true;
       stereoInfo.textContent = "";
       stereoMessage.textContent = message;
@@ -470,25 +496,32 @@
 
     /** Display both halves together. A slow browser skips requests instead of queuing frames. */
     async function drawPair() {
-      if (loadingPair || stereo.hidden || sessionEnded) return;
+      if (loadingPair || paused || stereo.hidden || sessionEnded) return;
       loadingPair = true;
       try {
         const response = await fetch("rectified.jpg");
+        if (paused || stereo.hidden || sessionEnded) return;
         if (response.status === 204) return clearPair("Waiting for a matched pair…");
         if (!response.ok) throw Error(await response.text());
         const info = JSON.parse(response.headers.get("X-Stereo"));
         const image = await createImageBitmap(await response.blob());
+        if (paused || stereo.hidden || sessionEnded) {
+          image.close();
+          return;
+        }
         if (canvas.width !== image.width || canvas.height !== image.height) {
           canvas.width = image.width;
           canvas.height = image.height;
         }
         canvas.getContext("2d").drawImage(image, 0, 0);
         image.close();
-        if (stereo.hidden || sessionEnded) return;
+        stereoSession = info.session;
+        measure.disabled = false;
         canvas.hidden = false;
         stereoMessage.textContent = "";
         stereoInfo.textContent = `Spacing ${info.baseline_mm.toFixed(1)} mm · Skew ${info.skew_us.toFixed(1)} µs · Session ${info.session}`;
       } catch (error) {
+        if (paused || sessionEnded) return;
         clearInterval(stereoTimer);
         clearPair(error.message);
       } finally {
@@ -496,9 +529,64 @@
       }
     }
 
+    /** Keep the annotated still visible until the user resumes the live pair. */
+    document.getElementById("ballForm").onsubmit = async event => {
+      event.preventDefault();
+      if (measure.disabled) return;
+      paused = true;
+      const reference = depth.valueAsNumber;
+      measure.disabled = rectify.disabled = calibrate.disabled = depth.disabled = true;
+      resume.hidden = true;
+      ballResult.classList.remove("error");
+      ballResult.textContent = "Hold still · Checking full-resolution images…";
+      clearPair("Capturing both cameras…");
+      try {
+        const reply = await boardRequest("measure", stereoSession);
+        const image = new Image();
+        image.src = "data:image/jpeg;base64," + reply.image;
+        await image.decode();
+        if (sessionEnded) return;
+        canvas.getContext("2d").drawImage(image, 0, 0);
+        canvas.hidden = false;
+        stereoMessage.textContent = "";
+        stereoInfo.textContent = `Frozen pair · Skew ${reply.skew_us.toFixed(1)} µs · Session ${stereoSession}`;
+        resume.hidden = false;
+        if (reply.warning) {
+          ballResult.classList.add("error");
+          ballResult.textContent = reply.warning;
+          return;
+        }
+        const [x, y, z] = reply.xyz.map(value => (Math.round(value * 1000) / 1000).toFixed(3));
+        let result = `X ${x} m · Y ${y} m · Z ${z} m`;
+        if (Number.isFinite(reference)) {
+          const error = (reply.xyz[2] - reference) * 1000;
+          result += ` · Depth error ${error > 0 ? "+" : ""}${error.toFixed(1)} mm`;
+        }
+        ballResult.textContent = result;
+      } catch (error) {
+        paused = false;
+        ballResult.classList.add("error");
+        ballResult.textContent = error.message;
+      } finally {
+        rectify.disabled = calibrate.disabled = sessionEnded;
+        depth.disabled = paused || sessionEnded;
+      }
+    };
+
+    /** Clear the previous reading before displaying live frames again. */
+    function resumeLive() {
+      paused = false;
+      resume.hidden = true;
+      depth.disabled = sessionEnded;
+      ballResult.textContent = "";
+      clearPair("Waiting for a matched pair…");
+    }
+    resume.onclick = resumeLive;
+
     /** Switch between independent JPEG streams and one matched, rectified preview. */
     function showStereo(enabled) {
       clearInterval(stereoTimer);
+      resumeLive();
       grid.hidden = enabled;
       stereo.hidden = !enabled;
       rectify.setAttribute("aria-pressed", String(enabled));
@@ -682,6 +770,7 @@
     function showDisconnected(message) {
       sessionEnded = true;
       clearInterval(stereoTimer);
+      resumeLive();
       clearPair(message);
       rectify.disabled = true;
       showBoards(null);

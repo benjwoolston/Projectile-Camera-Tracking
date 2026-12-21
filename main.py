@@ -258,13 +258,23 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 self.server.settings = command
 
     def calibration_request(self, action, data):
-        """Capture and calibrate a single checkerboard session on the Mac."""
+        """Serialise checkerboard and ball captures so they cannot share a request."""
         server = self.server
         if server.pairs is None:
             return self.send_error(409)
         if not server.calibration_lock.acquire(blocking=False):
-            return self.send("application/json", b'{"error":"Another board check is running. Retry."}')
+            return self.send("application/json", b'{"error":"Another check is running. Retry."}')
         try:
+            if action == "measure":
+                from ball import measure_ball
+
+                calibration = server.rectifier
+                if calibration is None or calibration.session != data:
+                    raise ValueError("Reopen the rectified view to load the current calibration.")
+                frames = server.snapshots.capture(self.send_command, server.pairs.limit_us)
+                result = measure_ball(frames, calibration)
+                return self.send("application/json", json.dumps(result).encode())
+
             from calibration import CalibrationSession, annotated_preview
 
             if action == "new-board":
@@ -301,7 +311,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Accept only the local viewer's stop, pairing and camera control requests."""
         action = self.headers.get("X-Viewer")
-        board_actions = ("new-board", "check-board", "capture", "solve")
+        board_actions = ("new-board", "check-board", "capture", "solve", "measure")
         if action not in ("controls", "threshold", "stop", *board_actions) or self.path != session_path + action:
             return self.send_error(403)
         if action == "stop":

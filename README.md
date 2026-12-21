@@ -4,7 +4,7 @@ The goal of this project is to track an orange ping-pong ball in 3D. A single ca
 
 The first step is to find out whether **both cameras can see the whole throw**. If the ball leaves one view halfway through its flight, we lose the second angle we need to estimate depth. This viewer puts both feeds side by side on a Mac so we can adjust the camera positions and check the overlap before collecting any data.
 
-The Mac uses matched checkerboard photographs to calculate how the cameras are positioned relative to each other. The website shows either the original feeds or a rectified pair with matching horizontal guides. Video recording and ball tracking come later.
+The Mac uses matched checkerboard photographs to calculate how the cameras are positioned relative to each other. The website shows either the original feeds or a rectified pair with matching horizontal guides. It can measure a stationary orange ball in 3D. Video recording and tracking throws come later.
 
 ## How a frame gets from the Pi to the browser
 
@@ -30,7 +30,7 @@ Camera 1 starts first as the client. Camera 0 then starts as the timing server. 
 
 Both cameras share one Pi, so their IPv4 sync messages can stay on its loopback interface (`lo`) even when SSH uses IPv6. [setup-sync.sh](setup-sync.sh) installs a small systemd service on the Pi that restores the route for `239.255.255.250/32` at each boot. The route applies to all Pi traffic sent to that address.
 
-To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi sends full-resolution pixels only when the Mac requests a checkerboard capture.
+To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi sends full-resolution pixels only for checkerboard captures and stationary ball measurements.
 
 ### The browser displays the latest images
 
@@ -73,3 +73,13 @@ The Mac loads the newest session with a saved `calibration.json`. It scales the 
 The website displays the most recent accepted pair as one side-by-side image. Matching features should sit on the same horizontal line. Their horizontal separation changes with depth. The alignment lines are optional, and the panel shows the session, lens spacing and timestamp difference for the displayed pair.
 
 The combined display requests up to 30 updates per second. Capture and pairing continue at their own rate. If no fresh pair arrives for half a second, the image clears. The original images and full-resolution calibration captures stay unchanged.
+
+### Stationary ball check
+
+**Measure ball** requests a fresh 1536 × 864 pair within the selected timing threshold. On the Mac, [ball.py](ball.py) finds a single round orange region in each frame, corrects the centre coordinates for lens distortion and triangulates the position in metres relative to camera 0. It checks that the centres agree with the stereo geometry and that the apparent size is plausible for a 40 mm ball.
+
+The detector smooths colour noise and looks for a strongly saturated orange centre. It adjusts the brightness cutoff for each image to keep the shaded edge of the ball while excluding darker reflections.
+
+The rectified display freezes with a cross on each detected centre, even when a measurement fails. If either centre is missing or the projected position misses either centre by more than two full-resolution pixels, the viewer explains why it withheld the reading.
+
+X points right, Y down and Z forward. The optional known depth is measured along camera 0’s forward axis to the plane through the ball’s centre. The signed error is the measured Z minus that reference, in millimetres. The reference only affects the comparison. The website discards the reading when live preview resumes.
