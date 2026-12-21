@@ -629,6 +629,7 @@ def main():
     page = (ROOT / "index.html").read_text()
     page = page.replace("__GEOMETRY__", geometry).replace("__FPS_OPTIONS__", json.dumps(FPS_OPTIONS))
     page = page.replace("__SYNC_ENABLED__", json.dumps(not options.no_sync))
+    page = page.replace("/* PLAYBACK */", (ROOT / "playback.js").read_text())
     page = page.replace("__THROW_SECONDS__", str(THROW_SECONDS))
 
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):

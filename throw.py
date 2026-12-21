@@ -202,6 +202,7 @@ def add_time_slider(figure, rows):
         {
             "method": "restyle",
             "label": f"{time:.3f}",
+            "value": str(time),
             "args": [{"x": [[x]], "y": [[z]], "z": [[-y]]}, [marker_index]],
         }
         for _, time, x, y, z, *_ in points
@@ -213,10 +214,24 @@ def add_time_slider(figure, rows):
                 "currentvalue": {"prefix": "Measured time  ", "suffix": " s"},
                 "ticklen": 0,
                 "font": {"size": 10},
-                "len": 0.94,
-                "x": 0.03,
+                "len": 0.82,
+                "x": 0.16,
             }
         ]
+    )
+
+    figure.layout.updatemenus += (
+        {
+            "type": "buttons",
+            "showactive": False,
+            "bgcolor": "#233238",
+            "x": 0,
+            "xanchor": "left",
+            "y": 0,
+            "yanchor": "top",
+            "pad": {"t": 20},
+            "buttons": [{"label": "▶ Play", "method": "skip"}],
+        },
     )
 
 
@@ -271,8 +286,14 @@ def interactive_path(folder, rows, room=None):
         title={"text": title, "font": {"size": 14}},
         margin={"l": 0, "r": 0, "b": 0, "t": 110},
     )
+    playback = None
+    if figure.layout.sliders:
+        playback = Path(__file__).with_name("playback.js").read_text()
+        playback += "\nenablePlayback(document.getElementById('{plot_id}'));"
     figure.write_html(
-        folder / "path.html", config={"scrollZoom": True, "displaylogo": False}
+        folder / "path.html",
+        post_script=playback,
+        config={"scrollZoom": True, "displaylogo": False},
     )
     # Send only the coordinates and layout to the viewer, not another copy of Plotly.
     return json.loads(figure.to_json()) if figure.data else None

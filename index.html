@@ -604,6 +604,8 @@
       if (!throwPlot.hidden) Plotly.Plots.resize(throwPlot);
     };
 
+    /* PLAYBACK */
+
     /** Draw the new trajectory in the page using the local Plotly library. */
     async function displayThrow(reply) {
       throwResult.textContent = reply.summary;
@@ -617,6 +619,7 @@
           responsive: true, scrollZoom: true, displaylogo: false,
         });
         if (!throwPlot.querySelector("canvas")) return showStaticPlot();
+        enablePlayback(throwPlot);
         throwPlot.on("plotly_webglcontextlost", showStaticPlot);
         throwPng.hidden = true;
         switchPlot.textContent = "Show PNG";
@@ -631,6 +634,7 @@
     async function captureScene(action) {
       paused = true;
       controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = true;
+      throwPlot.stopPlayback?.();
       if (throwPlot.data) Plotly.purge(throwPlot);
       throwPng.hidden = throwPlot.hidden = switchPlot.hidden = true;
       ballResult.textContent = "";

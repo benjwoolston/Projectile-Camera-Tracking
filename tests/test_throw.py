@@ -156,6 +156,10 @@ class ThrowTest(unittest.TestCase):
         self.assertEqual(plot["layout"]["scene"]["aspectmode"], "data")
         steps = plot["layout"]["sliders"][0]["steps"]
         self.assertEqual(len(steps), 2)
+        self.assertEqual(steps[1]["value"], "0.02")
+        self.assertEqual(
+            plot["layout"]["updatemenus"][-1]["buttons"][0]["label"], "▶ Play"
+        )
         self.assertEqual(
             steps[-1]["args"], [{"x": [[0.1]], "y": [[2]], "z": [[-0.3]]}, [2]]
         )
