@@ -1,14 +1,23 @@
-# Two camera views of a ping-pong throw
+# Tracking a ping-pong ball in 3D
 
-The goal of this project is to track an orange ping-pong ball in 3D. A single camera shows where the ball appears in a picture, but it’s hard to tell how far away it is. Two cameras see the ball from slightly different angles. The Mac uses that difference to estimate the ball’s position in space.
+I built a stereo camera system to measure the flight of an orange ping-pong ball. I can record a five-second throw, rotate the resulting 3D path and replay the ball’s movement against a scan of the room.
 
-The first step is to find out whether **both cameras can see the whole throw**. If the ball leaves one view halfway through its flight, we lose the second angle we need to estimate depth. This viewer puts both feeds side by side on a Mac so we can adjust the camera positions and check the overlap before collecting any data.
+## Project timeline
 
-The Mac uses matched checkerboard photographs to calculate how the cameras are positioned relative to each other. The website shows either the original feeds or a rectified pair with matching horizontal guides. It can measure a stationary ball or record a throw for offline 3D tracking.
+| Stage | Goal | Achievement or next step |
+| --- | --- | --- |
+| 1. Camera preview | Check that both cameras can see the whole throw | I streamed both views from the Pi to my Mac and added shared exposure and gain controls. |
+| 2. Synchronisation | Capture the ball at the same instant | I enabled software sync and paired frames by sensor timestamp with an adjustable tolerance. |
+| 3. Calibration | Convert image coordinates into metres | I used checkerboard pairs to calibrate the cameras, aligned the views and measured a stationary ball’s 3D position. |
+| 4. Throw tracking | Reconstruct a complete throw offline | I added five-second recordings, saved timestamped positions to CSV and plotted the path in 3D. |
+| 5. Room scan and replay | Show where the ball moved in the room | I added a coloured room scan and playback at the recorded times. |
+| 6. Motion analysis · Planned | Measure how the ball’s motion changes | I’ll estimate velocity and acceleration from the recorded positions. |
+| 7. Prediction · Planned | Predict the ball’s position 50 and 100 ms ahead | I’ll compare a gravity model with learned corrections on throws held back for testing. |
+| 8. Live tracking · Planned | Follow the ball during a throw | I’ll adapt the offline tracker to process incoming stereo pairs in real time. |
 
-## How a frame gets from the Pi to the browser
+## How I split the work
 
-Two Camera Module 3 cameras connect to a Raspberry Pi 5. The Pi handles the cameras, and the Mac runs a small web server so we can watch both feeds in a browser.
+I use a Raspberry Pi 5 to capture the images and my Mac to run the computer vision and host the local viewer. This lets me repeat calibration and analyse saved throws with the Pi switched off.
 
 ```text
 Raspberry Pi 5                         Mac
@@ -18,13 +27,24 @@ Camera 1 ─┘                                      └─ Camera 1 view
                                                      index.html
 ```
 
-### The Mac starts the cameras
+| Component | What I use it for |
+| --- | --- |
+| [cameras.py](cameras.py) | Configure both cameras, stream previews and buffer full-resolution throws |
+| [main.py](main.py) and [index.html](index.html) | Control the cameras, pair frames and display timing statistics |
+| [calibration.py](calibration.py) | Calculate lens geometry and align the two views |
+| [ball.py](ball.py) | Find the ball’s centre in both images and triangulate its position |
+| [room.py](room.py) | Build a coloured point cloud and estimate missing surfaces |
+| [throw.py](throw.py) and [playback.js](playback.js) | Save the track, plot it in 3D and replay it at the recorded times |
+
+## How I capture a stereo pair
+
+I check that both cameras can see the entire flight path before recording. If the ball leaves either view, I lose the second angle I need to measure depth.
 
 [main.py](main.py) sends [cameras.py](cameras.py) to the Pi over SSH. The Pi runs the script for the duration of the viewing session.
 
 ### The Pi streams both views
 
-The two cameras are mounted upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 100 fps** per camera. This leaves room for the client to shorten frames while adjusting its timing, as described in [Raspberry Pi’s software sync guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#software-camera-synchronisation). Both modes default to 100 fps. At 120 fps there is less room for sync corrections.
+I mounted two Camera Module 3 Standard cameras upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 100 fps** per camera. This leaves room for the client to shorten frames while adjusting its timing, as described in [Raspberry Pi’s software sync guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#software-camera-synchronisation). Both modes default to 100 fps. At 120 fps there is less room for sync corrections.
 
 Camera 1 starts first as the client. Camera 0 then starts as the timing server. The Pi waits up to 12 seconds for both cameras to report `SyncReady` before streaming. This confirms startup readiness.
 
@@ -34,11 +54,11 @@ Both cameras share one Pi, so their IPv4 sync messages can stay on its loopback 
 
 To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. Checkerboard captures and stationary measurements use uncompressed full-resolution images. Throws use full-resolution JPEGs.
 
-### Why we use a floodlight and 100 fps
+### Why I use a floodlight and 100 fps
 
 The floodlight puts more light on the orange ball so both cameras can use shorter exposures. This reduces motion blur and helps the detector pick out the ball’s edge.
 
-We changed the default from 110 to **100 fps** for synchronised capture. A floodlight on a 50 Hz supply can pulse twice per mains cycle, giving 100 light pulses per second. At 100 fps, each frame starts about 10 ms after the previous one, matching that pulse interval. This can reduce the strobe effect. The cameras synchronise with each other independently of the light, so some flicker or horizontal banding may remain.
+I changed the default from 110 to **100 fps** for synchronised capture. A floodlight on a 50 Hz supply can pulse twice per mains cycle, giving 100 light pulses per second. At 100 fps, each frame starts about 10 ms after the previous one, matching that pulse interval. This can reduce the strobe effect. The cameras synchronise with each other independently of the light, so some flicker or horizontal banding may remain.
 
 ### The browser displays the latest images
 
@@ -46,15 +66,19 @@ We changed the default from 110 to **100 fps** for synchronised capture. A flood
 
 The viewer has shared exposure and gain controls. In automatic mode, each camera adjusts to the light independently. In manual mode, both receive the same settings. Focus stays fixed, and white balance is automatic by default.
 
-### How the Mac pairs frames
+### How I match frames by capture time
 
-The Mac compares sensor timestamps from the Pi. Each preview frame can be used once. A pair is accepted when its absolute timestamp difference is within the live threshold of **25–200 µs** (default 50 µs). The red section marks 25–50 µs. At 8 m/s the ball travels 0.4 mm in 50 µs. This is a timing tolerance, not a guarantee of 3D accuracy.
+The Mac compares sensor timestamps from the Pi. Each preview frame can be used once. A pair is accepted when its absolute timestamp difference is within the live threshold of **25–200 µs** (default 50 µs). The red section marks 25–50 µs. At 8 m/s the ball travels 0.4 mm in 50 µs. The sensors also expose different rows at slightly different times. Even with closely matched timestamps, a moving ball can appear at different instants in the two views.
 
 The website reports accepted pairs per second and the latest, median and maximum absolute timestamp difference for accepted pairs over the last second. The two live panels still update independently. The Mac keeps the latest matched preview pair separately.
 
 Changing the rate clears queued pairs and starts fresh timing, throughput and skipped-frame measurements. The skew limit stays the same. The lens calibration still applies while focus, crop and camera positions remain fixed.
 
 Changing the threshold resets pairing statistics, leaving camera streams and skipped-frame counts running. The viewer counts rejected pairs when the difference exceeds the selected threshold but stays below half a frame period. For larger gaps the older frame counts as unmatched. Missing timestamps and expired frames also count as unmatched. The paired percentage excludes frames still waiting for a partner and frames that never reached the Mac. Independent preview disables pairing.
+
+## How I calibrate the cameras
+
+I measure the printed squares and enter their actual width before starting a session. An incorrect square size changes the scale of every 3D measurement.
 
 ### Checkerboard capture
 
@@ -96,11 +120,7 @@ The rectified display freezes with a cross on each detected centre, even when a 
 
 X points right, Y down and Z forward. The optional known depth is measured along camera 0’s forward axis to the plane through the ball’s centre. The signed error is the measured Z minus that reference, in millimetres. The reference only affects the comparison. The website discards the reading when live preview resumes.
 
-### Current depth measurements
-
-Across 14 captures of the stationary ball at roughly 70 cm, the measured depth ranged from 704.4 to 706.4 mm. The readings varied by **up to about 2 mm**. This measures repeatability at one position. Establishing absolute depth error requires comparison with an independently measured distance.
-
-### Recording and tracking a throw
+## How I record and replay a throw
 
 **Record throw** in the rectified view starts a three-second countdown. At **Throw now!** the Pi pauses the preview and buffers five seconds of 1536 × 864 JPEGs at quality 90 in memory. It then sends both sequences to the Mac over SSH. Short exposures help keep the ball round enough to detect. At 8 m/s the ball moves 4 mm during a 500 µs exposure.
 
@@ -108,7 +128,11 @@ The Mac saves the images, frame metadata and a copy of the calibration in `throw
 
 `track.csv` covers the whole recording, including any time the ball is held still. Each pair uses the midpoint of its sensor timestamps. The file includes elapsed seconds, XYZ in metres relative to camera 0, signed skew in microseconds and a quality flag. Missing frames, timing failures and unreliable detections leave gaps. The interactive graph in the viewer and `path.html` supports dragging to rotate, scrolling to zoom and hovering over a point to see its time and position. The toolbar allows panning and resetting the view. The HTML works offline and `path.png` keeps a static copy. Both plots use colour for time and put −Y on the vertical axis so the ball rises on screen as it rises in the room.
 
-### Scanning the room before a throw
+I use **▶ Play** beside the measured-time slider to replay the throw once from the start using the recorded timestamps. Dragging the slider stops playback. The slider moves the orange marker between measured positions, skipping gaps. Its label shows the elapsed time for each sample. The room is for visual context only and does not change the ball coordinates or establish that a collision occurred.
+
+## How I reconstruct the room
+
+I scan the empty scene before recording so I can see how the path relates to the floor, walls and furniture.
 
 **Scan room** in the rectified view gives a three-second countdown, then captures five synchronised, uncompressed 1536 × 864 pairs. The room should be still and clear of people and the ball. [room.py](room.py) compares each pair in both directions. At least three pairs must agree within one pixel of the median horizontal offset. The calibration converts those offsets into metres relative to camera 0.
 
@@ -122,8 +146,14 @@ The latest successful scan for the same calibration is reused after restart. Sca
 
 Without a saved scan, the Mac uses up to seven pairs from the recording to estimate the background. The graph uses the front scan to estimate the floor and walls where enough points agree on a plane. It filters detached clusters and allows connected recesses up to 30 cm behind the fitted back wall. The original scan stays unchanged.
 
-**Estimated fill** follows nearby points’ depth relative to the fitted floor or wall. It borrows colour and depth from the same local layer, keeping steps greater than 25 mm separate. A check from camera 0 rejects fill that would cover a deeper observed surface. Estimates stay within the observed outline and 45 cm of support. Thin details and openings with no depth observations can still be missed. The viewer looks for broad furniture faces closer than the back wall. It estimates a side only when the scan also contains points extending back along that edge. The estimated side ends at the supported depth. Opaque points keep the wall from showing through furniture. The legend can hide the right wall and its fill together for a cutaway view. Other estimated areas have their own toggle. Front, left, right and overhead views all use the same geometry. Hidden surfaces remain uncertain and the fill never changes the ball coordinates. Older scans retain their original point count until a new scan is taken.
+### What I can infer from a front view
 
-The **▶ Play** button beside the measured-time slider plays the throw once from the start using the recorded timestamps. Dragging the slider stops playback. The slider moves the orange marker between measured positions, skipping gaps. Its label shows the elapsed time for each sample. The room is for visual context only and does not change the ball coordinates or establish that a collision occurred.
+I use the same geometry for the front, side and overhead views. Rotating the graph makes gaps easier to see, especially behind furniture. I keep **Estimated fill** on a separate layer so I can inspect what the reconstruction added.
 
-Both cameras must see the same surface. Plain walls, reflections and hidden areas can leave gaps or stray points. The cameras must stay fixed throughout the recording. If the scene has too little matching detail, the graph shows the trajectory alone. The saved graphs can reveal the room and stay in the Git-ignored `throws/` folder.
+- **Walls and floor.** I keep estimates inside the scanned outline and within 45 cm of nearby samples. I reject additions that would obscure a deeper observation from camera 0.
+- **Furniture.** I look for a broad face in front of the back wall and points extending behind its edges. I use those side samples to estimate local depth and colour, leaving gaps more than 12 cm from support. This keeps a cabinet’s side from extending all the way to the wall without evidence.
+- **Surface detail.** I smooth neighbouring samples only when their depth offsets differ by at most 25 mm and their colours are similar. This helps preserve edges between contrasting materials.
+
+I can hide the right wall and its fill together to inspect the room from the side. A single stereo viewpoint can’t recover hidden surfaces reliably. Plain walls, reflections and thin objects can still produce gaps or misplaced points. If there’s too little detail to reconstruct the room, I can still inspect the trajectory on its own.
+
+I keep scans, recordings and graphs out of Git because they can reveal the inside of the room.

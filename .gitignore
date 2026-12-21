@@ -7,3 +7,6 @@ __pycache__/
 # Local checkerboard photos and measurements
 /calibration_data/
 /throws/
+
+# Previous local recording batches
+/archive/

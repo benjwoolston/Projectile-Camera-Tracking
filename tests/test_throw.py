@@ -271,7 +271,14 @@ class ThrowTest(unittest.TestCase):
         self.assertFalse(list(room.furniture_fill(face, np.zeros_like(face), back)))
         a, z = np.mgrid[-0.4:0.1:12j, 3.25:3.56:8j].reshape(2, -1)
         xyz = np.vstack([face, np.column_stack([0 * a - 0.3, a, z])])
-        patch, _, _ = next(room.furniture_fill(xyz, np.zeros_like(xyz), back))
+        rgb = np.zeros_like(xyz, dtype=np.uint8)
+        rgb[xyz[:, 1] < -0.15] = [160, 90, 30]
+        patch, colours, _ = next(room.furniture_fill(xyz, rgb, back))
+        np.testing.assert_array_equal(
+            np.unique(colours, axis=0), [[0, 0, 0], [160, 90, 30]]
+        )
+        self.assertTrue((colours[patch[:, 1] < -0.2, 0] == 160).all())
+        self.assertTrue((colours[patch[:, 1] > -0.1, 0] == 0).all())
         self.assertAlmostEqual(patch[:, 2].min(), 3.2)
         self.assertGreater(patch[:, 2].max(), 3.5)
         self.assertLess(patch[:, 2].max(), 3.65)

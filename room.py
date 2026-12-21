@@ -328,8 +328,13 @@ def visible_fill(scan, candidates, normal):
     return keep
 
 
-def local_surface(labels, x, y, offsets, colours):
+def local_surface(shape, x, y, offsets, colours):
     """Carry local depth relief and colour into holes without blurring across steps."""
+    empty = np.ones(shape, np.uint8)
+    empty[y, x] = 0
+    distance, labels = cv2.distanceTransformWithLabels(
+        empty, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+    )
     # Store the signed distance from the fitted plane along with each sample's RGB.
     values = np.zeros((labels.max() + 1, 4), np.float32)
     values[labels[y, x], 0] = offsets
@@ -343,10 +348,15 @@ def local_surface(labels, x, y, offsets, colours):
     for dy in (0, 3, 6):
         for dx in (0, 3, 6):
             neighbour = padded[dy : dy + h, dx : dx + w]
-            similar = np.abs(neighbour[:, :, 0] - nearest[:, :, 0]) <= 0.025
+            # Keep separate depth layers and high-contrast colour edges sharp.
+            tolerance = (0.025, 35, 35, 35)
+            similar = (
+                cv2.inRange(cv2.absdiff(neighbour, nearest), (0, 0, 0, 0), tolerance)
+                > 0
+            )
             total += neighbour * similar[:, :, None]
             weights += similar
-    return total / weights[:, :, None]
+    return distance, total / weights[:, :, None]
 
 
 def furniture_fill(xyz, rgb, back):
@@ -397,14 +407,29 @@ def furniture_fill(xyz, rgb, back):
                     continue
                 # Interpolate between supported edges in the object's own depth range.
                 lo, hi = np.percentile(samples[:, along], [2, 98])
-                u, z = np.mgrid[lo:hi:0.012, front:end:0.012].reshape(2, -1)
-                patch = np.empty((len(z), 3))
-                patch[:, along], patch[:, 2] = u, z
-                patch[:, axis] = np.interp(
-                    z, [front, end], [edge, np.median(samples[:, axis])]
+                cell = 0.012
+                u, z = np.mgrid[lo:hi:cell, front:end:cell]
+                x = np.rint((samples[:, 2] - front) / cell).astype(int)
+                y = np.rint((samples[:, along] - lo) / cell).astype(int)
+                valid = (x < z.shape[1]) & (y >= 0) & (y < z.shape[0])
+                if not valid.any():
+                    continue
+                distance, surface = local_surface(
+                    z.shape,
+                    x[valid],
+                    y[valid],
+                    samples[valid, axis] - edge,
+                    rgb[side][valid],
                 )
-                palette = np.median(rgb[side], axis=0).astype(np.uint8)
-                yield patch, np.broadcast_to(palette, patch.shape), np.eye(3)[axis]
+                # Anchor the front seam and fade in measured relief over 6 cm.
+                fill = (distance > 0) & (distance * cell <= 0.12)
+                patch = np.empty((fill.sum(), 3))
+                patch[:, along], patch[:, 2] = u[fill], z[fill]
+                patch[:, axis] = edge + surface[fill, 0] * np.minimum(
+                    (z[fill] - front) / 0.06, 1
+                )
+                colours = np.rint(surface[fill, 1:]).astype(np.uint8)
+                yield patch, colours, np.eye(3)[axis]
 
 
 def complete_room(room):
@@ -449,12 +474,7 @@ def complete_room(room):
         mask = np.zeros(tuple(uv.max(axis=0)[::-1] + 1), np.uint8)
         cv2.fillConvexPoly(mask, cv2.convexHull(uv), 1)
         x, y = uv.T
-        empty = np.ones_like(mask)
-        empty[y, x] = 0
-        distance, labels = cv2.distanceTransformWithLabels(
-            empty, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
-        )
-        surface = local_surface(labels, x, y, offsets[near], rgb[near])
+        distance, surface = local_surface(mask.shape, x, y, offsets[near], rgb[near])
         v, u = np.nonzero((mask > 0) & (distance > 0) & (distance * cell <= 0.45))
         patches = centre + ((np.column_stack([u, v]) + origin) * cell) @ basis
         patches += surface[v, u, :1] * normal
