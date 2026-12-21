@@ -300,27 +300,34 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         if not server.calibration_lock.acquire(blocking=False):
             return self.send("application/json", b'{"error":"Another check is running. Retry."}')
         try:
-            if action in ("capture", "measure", "throw") and any(feed.waiting_fps for feed in feeds):
+            if action in ("capture", "measure", "throw", "scan") and any(feed.waiting_fps for feed in feeds):
                 raise ValueError("Wait for both cameras to reach the selected rate.")
-            if action in ("measure", "throw"):
+            if action in ("measure", "throw", "scan"):
                 from ball import measure_ball
 
                 calibration = server.rectifier
                 if calibration is None or calibration.session != data:
                     raise ValueError("Reopen the rectified view to load the current calibration.")
-                if action == "throw":
-                    from throw import record, track
+                if action in ("throw", "scan"):
+                    from throw import create_scan, record, track
 
                     if not server.pairs.fresh_pair():
-                        raise ValueError("Wait for fresh synchronised pairs before recording.")
-                    folder = record(server.snapshots, self.send_command, calibration,
-                                    server.fps, server.pairs.limit_us)
-                    # The intentional preview pause is not a run of dropped frames.
-                    with frame_available:
-                        for feed in feeds:
-                            feed.change_rate(server.fps)
-                        server.pairs.change_rate(server.fps)
-                    result = track(folder)
+                        raise ValueError("Wait for fresh synchronised pairs.")
+                    limit = server.pairs.limit_us
+                    if action == "scan":
+                        folder, result = create_scan(
+                            calibration, lambda: server.snapshots.capture(self.send_command, limit)
+                        )
+                        server.room_scan = folder / "room.npz"
+                    else:
+                        folder = record(server.snapshots, self.send_command, calibration,
+                                        server.fps, limit, server.room_scan)
+                        # The intentional preview pause is not a run of dropped frames.
+                        with frame_available:
+                            for feed in feeds:
+                                feed.change_rate(server.fps)
+                            server.pairs.change_rate(server.fps)
+                        result = track(folder)
                     png = (folder / "path.png").read_bytes()
                     result["png"] = base64.b64encode(png).decode("ascii")
                     return self.send("application/json", json.dumps(result).encode())
@@ -364,7 +371,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Accept only the local viewer's stop, pairing and camera control requests."""
         action = self.headers.get("X-Viewer")
-        board_actions = ("new-board", "check-board", "capture", "solve", "measure", "throw")
+        board_actions = ("new-board", "check-board", "capture", "solve", "measure", "throw", "scan")
         if action not in ("controls", "fps", "threshold", "stop", *board_actions) or self.path != session_path + action:
             return self.send_error(403)
         if action == "stop":
@@ -411,7 +418,10 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 paths = sorted((ROOT / "calibration_data").glob("*/calibration.json"))
                 if not paths:
                     raise ValueError("Calculate a calibration first.")
+                from room import saved_scan
+
                 rectifier = RectifiedPreview(paths[-1])
+                self.server.room_scan = saved_scan(rectifier)
                 self.server.rectifier = rectifier
             pair = self.server.pairs.fresh_pair()
             if not pair:
@@ -423,6 +433,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             return self.send("text/plain", f"Cannot rectify. {error}".encode(), 409)
         self.send("image/jpeg", image, stereo={
             "session": rectifier.session,
+            "scan": self.server.room_scan.parent.name if self.server.room_scan else None,
             "baseline_mm": rectifier.baseline_mm,
             "skew_us": abs(pair[0][0] - pair[1][0]) / 1000,
         })

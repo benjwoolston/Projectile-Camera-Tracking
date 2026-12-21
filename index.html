@@ -363,6 +363,8 @@
     <article id="stereo" hidden>
       <section id="throwPanel">
         <div class="row">
+          <button id="scan" type="button" disabled>Scan room</button>
+          <span id="scanStatus">Keep the room empty and the cameras still.</span>
           <button id="record" type="button" disabled>Record throw · __THROW_SECONDS__ s</button>
           <output id="throwResult" role="status">3 s countdown · Full resolution · Saved on this Mac · Try 500–1000 µs exposure in bright light</output>
           <button id="switchPlot" type="button" hidden>Show PNG</button>
@@ -522,6 +524,8 @@
     const stereoInfo = document.getElementById("stereoInfo");
     const stereoMessage = document.getElementById("stereoMessage");
     const measure = document.getElementById("measure");
+    const scan = document.getElementById("scan");
+    const scanStatus = document.getElementById("scanStatus");
     const record = document.getElementById("record");
     const throwResult = document.getElementById("throwResult");
     const throwPlot = document.getElementById("throwPlot");
@@ -537,7 +541,7 @@
 
     /** Hide the last pair when fresh matched frames stop arriving. */
     function clearPair(message) {
-      record.disabled = measure.disabled = true;
+      scan.disabled = record.disabled = measure.disabled = true;
       canvas.hidden = true;
       stereoInfo.textContent = "";
       stereoMessage.textContent = message;
@@ -565,7 +569,14 @@
         canvas.getContext("2d").drawImage(image, 0, 0);
         image.close();
         stereoSession = info.session;
-        record.disabled = measure.disabled = false;
+        if (!info.scan) {
+          scanStatus.textContent = "Scan the empty room first or estimate it during the throw.";
+        } else if (info.scan.endsWith("-compact")) {
+          scanStatus.textContent = "Compact scan " + info.scan.slice(0, 15) + " · Rescan if the room changes.";
+        } else {
+          scanStatus.textContent = "Earlier scan loaded · Rescan for a lighter graph.";
+        }
+        scan.disabled = record.disabled = measure.disabled = false;
         canvas.hidden = false;
         stereoMessage.textContent = "";
         stereoInfo.textContent = `Spacing ${info.baseline_mm.toFixed(1)} mm · Skew ${info.skew_us.toFixed(1)} µs · Session ${info.session}`;
@@ -616,8 +627,8 @@
       }
     }
 
-    /** Pause preview requests while both workers capture and transfer the burst. */
-    record.onclick = async () => {
+    /** Pause the live view for either a room scan or a timed throw. */
+    async function captureScene(action) {
       paused = true;
       controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = true;
       if (throwPlot.data) Plotly.purge(throwPlot);
@@ -627,15 +638,20 @@
       let timer;
       try {
         for (let seconds = 3; seconds > 0; seconds--) {
-          throwResult.textContent = `Get ready · ${seconds}`;
+          throwResult.textContent = action === "scan"
+            ? `Leave the room clear · ${seconds}` : `Get ready · ${seconds}`;
           await new Promise(resolve => setTimeout(resolve, 1000));
           if (sessionEnded) return;
         }
-        stereoMessage.textContent = throwResult.textContent = "Throw now!";
-        timer = setTimeout(() => {
-          stereoMessage.textContent = throwResult.textContent = "Transferring and tracking on the Mac…";
-        }, __THROW_SECONDS__ * 1000);
-        const reply = await boardRequest("throw", stereoSession);
+        if (action === "scan") {
+          stereoMessage.textContent = throwResult.textContent = "Scanning five pairs at three resolutions · Keep the scene still…";
+        } else {
+          stereoMessage.textContent = throwResult.textContent = "Throw now!";
+          timer = setTimeout(() => {
+            stereoMessage.textContent = throwResult.textContent = "Transferring and tracking on the Mac…";
+          }, __THROW_SECONDS__ * 1000);
+        }
+        const reply = await boardRequest(action, stereoSession);
         if (sessionEnded) return;
         await displayThrow(reply);
       } catch (error) {
@@ -645,7 +661,9 @@
         controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = sessionEnded;
         if (!sessionEnded) resumeLive();
       }
-    };
+    }
+    scan.onclick = () => captureScene("scan");
+    record.onclick = () => captureScene("throw");
 
     /** Keep the annotated still visible until the user resumes the live pair. */
     document.getElementById("ballForm").onsubmit = async event => {

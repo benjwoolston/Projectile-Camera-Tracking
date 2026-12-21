@@ -107,3 +107,23 @@ Across 14 captures of the stationary ball at roughly 70 cm, the measured depth r
 The Mac saves the images, frame metadata and a copy of the calibration in `throws/<throw_id>/`. Git ignores these folders. [throw.py](throw.py) pairs the original images by sensor timestamp using the selected threshold, finds the ball in each image and triangulates its centre. The viewer reports the number of matched pairs per second of recording and how many yielded a 3D position.
 
 `track.csv` covers the whole recording, including any time the ball is held still. Each pair uses the midpoint of its sensor timestamps. The file includes elapsed seconds, XYZ in metres relative to camera 0, signed skew in microseconds and a quality flag. Missing frames, timing failures and unreliable detections leave gaps. The interactive graph in the viewer and `path.html` supports dragging to rotate, scrolling to zoom and hovering over a point to see its time and position. The toolbar allows panning and resetting the view. The HTML works offline and `path.png` keeps a static copy. Both plots use colour for time and put −Y on the vertical axis so the ball rises on screen as it rises in the room.
+
+### Scanning the room before a throw
+
+**Scan room** in the rectified view gives a three-second countdown, then captures five synchronised, uncompressed 1536 × 864 pairs. The room should be still and clear of people and the ball. [room.py](room.py) compares each pair in both directions. At least three pairs must agree within one pixel of the median horizontal offset. The calibration converts those offsets into metres relative to camera 0.
+
+For the room only, the Mac reduces each image to 768 × 432 and retries gaps at 384 × 216 and 192 × 108. The ball still uses the original full-resolution images.
+
+The Mac filters small disconnected clusters and extreme depths. It fills gaps up to 24 pixels wide when the two sides are within 10 cm of each other in depth. These estimates come from the original neighbours, so a filled area cannot grow into a larger hole. The viewer reports stereo coverage and filled coverage separately, before the graph is simplified.
+
+Each occupied 2 × 2 tile contributes one coloured point to the graph. A stereo match takes priority over a filled point. This keeps the graph responsive while retaining sparsely covered areas. Small objects or distant features can be lost during filtering.
+
+The latest successful scan for the same calibration is reused after restart. Scans live in `calibration_data/<session>/scans/` with an interactive graph, PNG, calibration and point cloud. Each throw gets a copy of its scan. Moving the rig or rearranging the room calls for a new scan. Changing the cameras’ relative positions or focus also requires recalibration.
+
+Without a saved scan, the Mac uses up to seven pairs from the recording to estimate the background. The graph uses the front scan to estimate the floor and walls where enough points agree on a plane. It filters detached clusters and allows connected recesses up to 30 cm behind the fitted back wall. The original scan stays unchanged.
+
+**Estimated fill** follows nearby points’ depth relative to the fitted floor or wall. It borrows colour and depth from the same local layer, keeping steps greater than 25 mm separate. A check from camera 0 rejects fill that would cover a deeper observed surface. Estimates stay within the observed outline and 45 cm of support. Thin details and openings with no depth observations can still be missed. The viewer looks for broad furniture faces closer than the back wall. It estimates a side only when the scan also contains points extending back along that edge. The estimated side ends at the supported depth. Opaque points keep the wall from showing through furniture. The legend can hide the right wall and its fill together for a cutaway view. Other estimated areas have their own toggle. Front, left, right and overhead views all use the same geometry. Hidden surfaces remain uncertain and the fill never changes the ball coordinates. Older scans retain their original point count until a new scan is taken.
+
+The slider moves the orange marker between measured positions, skipping gaps. Its label shows the elapsed time for each sample. The room is for visual context only and does not change the ball coordinates or establish that a collision occurred.
+
+Both cameras must see the same surface. Plain walls, reflections and hidden areas can leave gaps or stray points. The cameras must stay fixed throughout the recording. If the scene has too little matching detail, the graph shows the trajectory alone. The saved graphs can reveal the room and stay in the Git-ignored `throws/` folder.

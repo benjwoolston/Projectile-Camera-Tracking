@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import queue
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -13,15 +14,18 @@ import numpy as np
 from ball import find_ball, triangulate
 from calibration import RectifiedPreview
 from cameras import HEIGHT, THROW_END, THROW_SECONDS, WIDTH
+from room import boundary, capture_room, complete_room, load_room, scan_room
 
 ROOT = Path(__file__).resolve().parent / "throws"
 
 
-def record(snapshots, send, calibration, fps, limit_us):
+def record(snapshots, send, calibration, fps, limit_us, scan=None):
     """Keep both streams and a copy of the exact calibration used for this throw."""
     folder = ROOT / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     folder.mkdir(parents=True)
     (folder / "calibration.json").write_text(json.dumps(calibration.report, indent=2))
+    if scan is not None:
+        shutil.copyfile(scan, folder / "room.npz")
     streams = [[], []]
     finished = set()
     snapshots.request_id += 1
@@ -48,6 +52,7 @@ def record(snapshots, send, calibration, fps, limit_us):
         "duration_s": THROW_SECONDS,
         "limit_us": limit_us,
         "cameras": streams,
+        "scan": scan.parent.name if scan is not None else None,
     }
     (folder / "frames.json").write_text(json.dumps(session, indent=2))
     return folder
@@ -102,20 +107,137 @@ def locate(folder, pair, calibration):
         return "geometry", None
 
 
-def interactive_path(folder, rows):
+def add_room(figure, room):
+    """Separate the fitted wall and floor points so they can be hidden."""
+    scanned, extra = complete_room(room)
+    right = boundary(scanned[0], 0) if extra is not None else None
+    layers = []
+    for name, cloud in (("Room", scanned), ("Estimated fill", extra)):
+        if cloud is None:
+            continue
+        if right is None:
+            layers.append((name, cloud))
+            continue
+        centre, normal, _ = right
+        xyz, rgb = cloud
+        side = np.abs((xyz - centre) @ normal) <= 0.085
+        layers.append((name, (xyz[~side], rgb[~side])))
+        if side.any():
+            label = "Right wall" if name == "Room" else "Right wall fill"
+            layers.append((label, (xyz[side], rgb[side])))
+    for name, cloud in layers:
+        xyz, rgb = cloud
+        x, y, z = np.round(xyz, 3).T
+        figure.add_scatter3d(
+            x=x.tolist(),
+            y=z.tolist(),
+            z=(-y).tolist(),
+            name=name,
+            legendgroup="Side" if name.startswith("Right wall") else name,
+            showlegend=name != "Right wall fill",
+            mode="markers",
+            hovertemplate="Right X %{x:.3f} m<br>Forward Z %{y:.3f} m<br>Up −Y %{z:.3f} m<extra></extra>"
+            if name in ("Room", "Right wall")
+            else None,
+            hoverinfo="skip" if "fill" in name.lower() else None,
+            marker={
+                "size": 2,
+                "opacity": 1.0,
+                "color": [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in rgb],
+            },
+        )
+    views = [
+        ("Front", 0, -1.65, 0.12),
+        ("Left", -1.65, -0.25, 0.32),
+        ("Right", 1.65, -0.25, 0.32),
+        ("Above", 0, -0.15, 1.8),
+    ]
+    buttons = [
+        {
+            "label": label,
+            "method": "relayout",
+            "args": [{"scene.camera.eye": {"x": x, "y": y, "z": z}}],
+        }
+        for label, x, y, z in views
+    ]
+    figure.update_scenes(
+        aspectmode="data", camera_eye={"x": 0.55, "y": -1.55, "z": 0.53}
+    )
+    figure.update_layout(
+        legend={"orientation": "h", "x": 0, "y": 1.02, "groupclick": "togglegroup"},
+        updatemenus=[
+            {
+                "buttons": buttons,
+                "type": "buttons",
+                "direction": "right",
+                "showactive": False,
+                "x": 1,
+                "xanchor": "right",
+                "y": 1.02,
+                "yanchor": "bottom",
+                "bgcolor": "#233238",
+            }
+        ],
+    )
+
+
+def add_time_slider(figure, rows):
+    """Move a single marker between measured points without filling gaps."""
+    points = [row for row in rows if row[2] is not None]
+    if len(points) < 2:
+        return
+    marker_index = len(figure.data)
+    first = points[0]
+    figure.add_scatter3d(
+        x=[first[2]],
+        y=[first[4]],
+        z=[-first[3]],
+        name="Ball",
+        mode="markers",
+        marker={"size": 8, "color": "#ff801b", "line": {"color": "white", "width": 2}},
+        hoverinfo="skip",
+        showlegend=False,
+    )
+    steps = [
+        {
+            "method": "restyle",
+            "label": f"{time:.3f}",
+            "args": [{"x": [[x]], "y": [[z]], "z": [[-y]]}, [marker_index]],
+        }
+        for _, time, x, y, z, *_ in points
+    ]
+    figure.update_layout(
+        sliders=[
+            {
+                "steps": steps,
+                "currentvalue": {"prefix": "Measured time  ", "suffix": " s"},
+                "ticklen": 0,
+                "font": {"size": 10},
+                "len": 0.94,
+                "x": 0.03,
+            }
+        ]
+    )
+
+
+def interactive_path(folder, rows, room=None):
     """Save a self-contained, rotatable graph for the viewer and offline use."""
     import plotly.graph_objects as go
 
     figure = go.Figure()
-    if any(row[2] is not None for row in rows):
+    if room is not None and not rows:
+        add_room(figure, room)
+        title = "Room scan · Toggle layers in the legend"
+    elif any(row[2] is not None for row in rows):
         # Keep blanks in the series so a missed detection breaks the line.
         figure.add_scatter3d(
             x=[row[2] for row in rows],
             y=[row[4] for row in rows],
             z=[-row[3] if row[3] is not None else None for row in rows],
+            name="Trajectory",
             mode="lines+markers",
             connectgaps=False,
-            line={"color": "#66999c", "width": 3},
+            line={"color": "#6ee5cf", "width": 4},
             marker={
                 "color": [row[1] or 0 for row in rows],
                 "size": 4,
@@ -127,22 +249,27 @@ def interactive_path(folder, rows):
                 "<br>Forward Z %{y:.3f} m<br>Up −Y %{z:.3f} m<extra></extra>"
             ),
         )
+        if room is not None:
+            add_room(figure, room)
+        add_time_slider(figure, rows)
+        title = "Drag to rotate · Scroll to zoom · Hover for coordinates"
+    else:
+        title = "No valid 3D detections"
+        figure.update_xaxes(visible=False)
+        figure.update_yaxes(visible=False)
+    if figure.data:
         figure.update_scenes(
             xaxis_title="Right X (m)",
             yaxis_title="Forward Z (m)",
             zaxis_title="Up −Y (m)",
             dragmode="orbit",
         )
-        title = "Drag to rotate · Scroll to zoom · Hover for coordinates"
-    else:
-        title = "No valid 3D detections"
-        figure.update_xaxes(visible=False)
-        figure.update_yaxes(visible=False)
     figure.update_layout(
         template="plotly_dark",
+        showlegend=room is not None,
         paper_bgcolor="#101315",
         title={"text": title, "font": {"size": 14}},
-        margin={"l": 0, "r": 0, "b": 0, "t": 60},
+        margin={"l": 0, "r": 0, "b": 0, "t": 110},
     )
     figure.write_html(
         folder / "path.html", config={"scrollZoom": True, "displaylogo": False}
@@ -151,31 +278,78 @@ def interactive_path(folder, rows):
     return json.loads(figure.to_json()) if figure.data else None
 
 
-def plot_path(folder, rows):
+def plot_path(folder, rows, room=None):
     """Plot measured XYZ in camera 0 coordinates. Broken lines indicate gaps."""
     from matplotlib.figure import Figure
 
     figure = Figure(figsize=(9, 5), layout="constrained")
-    ax = figure.add_subplot(projection="3d")
+    ax = figure.add_subplot(projection="3d", computed_zorder=False)
     ax.set_box_aspect(None, zoom=0.86)
-    positions = np.array([row[2:5] for row in rows], dtype=float)
+    positions = np.array([row[2:5] for row in rows], dtype=float).reshape(-1, 3)
     x, y, z = positions.T
+    if room is not None:
+        (xyz, rgb), extra = complete_room(room)
+        if extra is not None:
+            xyz = np.vstack((xyz, extra[0]))
+            rgb = np.vstack((rgb, extra[1]))
+        rx, ry, rz = xyz.T
+        ax.scatter(
+            rx,
+            rz,
+            -ry,
+            c=rgb / 255,
+            s=3,
+            alpha=0.85,
+            linewidths=0,
+            depthshade=False,
+            zorder=1,
+        )
+        bounds = np.vstack([xyz, positions[np.isfinite(x)]])
+        ax.set_box_aspect(np.maximum(np.ptp(bounds, axis=0)[[0, 2, 1]], 0.1), zoom=0.90)
     if np.isfinite(x).any():
         ax.plot(x, z, -y, color="#568c99", linewidth=1)
-        points = ax.scatter(x, z, -y, c=[row[1] for row in rows], cmap="plasma", s=22)
+        points = ax.scatter(
+            x, z, -y, c=[row[1] for row in rows], cmap="plasma", s=14, zorder=4
+        )
         figure.colorbar(points, ax=ax, label="Time (s)", shrink=0.65, pad=0.09)
         ax.locator_params(nbins=4)
-        ax.view_init(elev=22, azim=-65)
-    else:
+        ax.view_init(elev=28, azim=-60)
+    elif room is None:
         ax.text2D(0.05, 0.9, "No valid 3D detections", transform=ax.transAxes)
     ax.set(
         xlabel="Right X (m)",
         ylabel="Forward Z (m)",
         zlabel="Up −Y (m)",
-        title="Measured ball path",
+        title="Room scan"
+        if not rows
+        else "Measured ball path in the visible room"
+        if room is not None
+        else "Measured ball path",
     )
     ax.zaxis.labelpad = 16
     figure.savefig(folder / "path.png", dpi=130)
+
+
+def create_scan(calibration, capture):
+    """Publish a reusable scan only after capture and both plots succeed."""
+    room, (coverage, filled) = capture_room(calibration, capture)
+    folder = (
+        calibration.path.parent
+        / "scans"
+        / datetime.now().strftime("%Y%m%d-%H%M%S-%f-compact")
+    )
+    folder.mkdir(parents=True)
+    (folder / "calibration.json").write_text(json.dumps(calibration.report))
+    plot_path(folder, [], room)
+    plot = interactive_path(folder, [], room)
+    temporary = folder / "pending.npz"
+    np.savez_compressed(temporary, xyz=room[0], rgb=room[1])
+    temporary.replace(folder / "room.npz")
+    summary = (
+        f"5 pairs · {coverage:.1f}% image coverage ({coverage - filled:.1f}% stereo, {filled:.1f}% filled) · "
+        f"{len(room[0]):,} room points · Saved for subsequent throws"
+    )
+    return folder, {"plot": plot, "summary": summary}
 
 
 def track(folder):
@@ -185,7 +359,8 @@ def track(folder):
     calibration = RectifiedPreview(folder / "calibration.json")
     rows = []
     first = previous = None
-    accepted = valid = 0
+    pairs = []
+    valid = 0
     period = 1e9 / session["fps"]
     for stamp, skew, flag, pair in match_frames(session):
         if stamp is not None and first is None:
@@ -199,7 +374,7 @@ def track(folder):
             rows.append([folder.name, None, None, None, None, None, "time_gap", None])
         xyz = None
         if pair:
-            accepted += 1
+            pairs.append(pair)
             flag, xyz = locate(folder, pair, calibration)
             valid += int(xyz is not None)
         elapsed = (stamp - first) / 1e9 if stamp is not None else None
@@ -232,8 +407,18 @@ def track(folder):
             ]
         )
         writer.writerows(rows)
-    plot_path(folder, rows)
-    plot = interactive_path(folder, rows)
+    accepted = len(pairs)
+    room = None
+    if valid and session.get("scan"):
+        room = load_room(folder / "room.npz")
+    elif valid:
+        try:
+            room = scan_room(folder, pairs, calibration)
+        except cv2.error:
+            # A failed background match should never cost us the ball graph.
+            room = None
+    plot_path(folder, rows, room)
+    plot = interactive_path(folder, rows, room)
     counts = [len(stream) for stream in session["cameras"]]
     summary = (
         f"Frames {counts[0]} / {counts[1]} · {accepted} matched "
@@ -243,6 +428,13 @@ def track(folder):
         summary += " · No synchronised pairs. Check the timing and sync status."
     elif not valid:
         summary += " · No reliable 3D detections. Check lighting and ball visibility in both views."
+    elif room is None:
+        summary += " · Too little stereo detail for a room scan."
+    else:
+        source = "Saved scan" if session.get("scan") else "Estimated from throw"
+        summary += (
+            f" · {source} · {len(room[0]):,} room points · Toggle layers in the legend."
+        )
     return {"summary": summary, "plot": plot}
 
 

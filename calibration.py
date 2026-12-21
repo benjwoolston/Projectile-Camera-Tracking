@@ -279,8 +279,9 @@ def calibration_summary(report):
 class RectifiedPreview:
     """Build the pixel maps once and reuse them for every matched preview."""
 
-    def __init__(self, path):
-        """Scale the saved lens matrices to the preview's matching field of view."""
+    def __init__(self, path, size=PREVIEW_SIZE):
+        """Build maps at preview size or full resolution for a room scan."""
+        self.path = path
         report = json.loads(path.read_text())
         self.report = report
         board = report["board"]
@@ -290,7 +291,7 @@ class RectifiedPreview:
             )
         self.session = path.parent.name
         self.baseline_mm = float(report["baseline_m"]) * 1000
-        scale = PREVIEW_SIZE[0] / WIDTH
+        scale = size[0] / WIDTH
         # Resizing also shifts the pixel centres by half a pixel at each scale.
         offset = (scale - 1) / 2
         resize = np.array([[scale, 0, offset], [0, scale, offset], [0, 0, 1]])
@@ -314,11 +315,12 @@ class RectifiedPreview:
         self.projections = (np.eye(3, 4), np.column_stack((rotation, translation)))
         try:
             # Crop to valid pixels so the two views have no empty borders.
-            r0, r1, p0, p1, *_ = cv2.stereoRectify(
-                *left, *right, PREVIEW_SIZE, rotation, translation, alpha=0
+            r0, r1, p0, p1, self.disparity_to_3d, *_ = cv2.stereoRectify(
+                *left, *right, size, rotation, translation, alpha=0
             )
+            self.rectification_0 = r0
             self.maps = [
-                cv2.initUndistortRectifyMap(*lens, r, p, PREVIEW_SIZE, cv2.CV_16SC2)
+                cv2.initUndistortRectifyMap(*lens, r, p, size, cv2.CV_16SC2)
                 for lens, r, p in [(left, r0, p0), (right, r1, p1)]
             ]
         except cv2.error as error:
