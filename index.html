@@ -70,7 +70,7 @@
       display: grid;
       place-items: center;
     }
-    #stereo canvas { position: absolute; width: 100%; height: 100%; }
+    #stereoFrame canvas { position: absolute; width: 100%; height: 100%; }
     #stereoFrame:has(canvas:not([hidden]))::after {
       content: "";
       position: absolute;
@@ -95,6 +95,12 @@
     }
     #ballResult { color: #9fe7d0; font-variant-numeric: tabular-nums; }
     #ballResult.error { color: #ffb9b0; }
+    #record { background: #9fe7d0; color: #10211d; font-weight: 600; }
+    #throwPanel { padding: 14px 16px; border-bottom: 1px solid #323a3f; }
+    #throwResult { overflow-wrap: anywhere; }
+    #throwPlot { display: block; width: 100%; height: clamp(410px, 65vh, 760px); border: 0; margin-top: 12px; }
+    #throwPng { position: static; height: auto; max-width: 900px; margin: 12px auto; }
+    #throwPng[hidden], #throwPlot[hidden] { display: none; }
     .views.single {
       grid-template-columns: minmax(0, 1fr);
       max-width: calc((100vh - 260px) * 16 / 9);
@@ -355,6 +361,15 @@
       <output id="captureResult" role="status"></output>
     </section>
     <article id="stereo" hidden>
+      <section id="throwPanel">
+        <div class="row">
+          <button id="record" type="button" disabled>Record throw · __THROW_SECONDS__ s</button>
+          <output id="throwResult" role="status">3 s countdown · Full resolution · Saved on this Mac · Try 500–1000 µs exposure in bright light</output>
+          <button id="switchPlot" type="button" hidden>Show PNG</button>
+        </div>
+        <img id="throwPng" hidden alt="Saved ball trajectory">
+        <div id="throwPlot" hidden aria-label="Interactive 3D ball path"></div>
+      </section>
       <form class="row" id="ballForm">
         <label>Known depth (m) <input id="depth" type="number" step="any" min="0.001" placeholder="Optional"></label>
         <button id="measure" disabled>Measure ball</button>
@@ -375,9 +390,10 @@
     <section class="views"></section>
     <footer>
       <span id="state">Connecting to cameras…</span
-      ><span>Live preview · No video recording<span id="zoomHint"> · Click a view to enlarge</span></span>
+      ><span>Preview · Record throws in Rectified view<span id="zoomHint"> · Click a view to enlarge</span></span>
     </footer>
   </main>
+  <script async src="plotly.js"></script>
   <script>
     const syncEnabled = __SYNC_ENABLED__;
     const syncLabel = document.getElementById("sync");
@@ -506,6 +522,11 @@
     const stereoInfo = document.getElementById("stereoInfo");
     const stereoMessage = document.getElementById("stereoMessage");
     const measure = document.getElementById("measure");
+    const record = document.getElementById("record");
+    const throwResult = document.getElementById("throwResult");
+    const throwPlot = document.getElementById("throwPlot");
+    const throwPng = document.getElementById("throwPng");
+    const switchPlot = document.getElementById("switchPlot");
     const depth = document.getElementById("depth");
     const resume = document.getElementById("resume");
     const ballResult = document.getElementById("ballResult");
@@ -516,7 +537,7 @@
 
     /** Hide the last pair when fresh matched frames stop arriving. */
     function clearPair(message) {
-      measure.disabled = true;
+      record.disabled = measure.disabled = true;
       canvas.hidden = true;
       stereoInfo.textContent = "";
       stereoMessage.textContent = message;
@@ -544,7 +565,7 @@
         canvas.getContext("2d").drawImage(image, 0, 0);
         image.close();
         stereoSession = info.session;
-        measure.disabled = false;
+        record.disabled = measure.disabled = false;
         canvas.hidden = false;
         stereoMessage.textContent = "";
         stereoInfo.textContent = `Spacing ${info.baseline_mm.toFixed(1)} mm · Skew ${info.skew_us.toFixed(1)} µs · Session ${info.session}`;
@@ -556,6 +577,75 @@
         loadingPair = false;
       }
     }
+
+    /** Keep the PNG available even when the browser cannot draw the 3D view. */
+    function showStaticPlot() {
+      throwPng.hidden = false;
+      throwPlot.hidden = switchPlot.hidden = true;
+      throwResult.textContent += " · 3D display unavailable. Showing saved PNG.";
+    }
+
+    /** Swap views without discarding the current rotation. */
+    switchPlot.onclick = () => {
+      throwPng.hidden = !throwPng.hidden;
+      throwPlot.hidden = !throwPng.hidden;
+      switchPlot.textContent = throwPlot.hidden ? "Show 3D" : "Show PNG";
+      if (!throwPlot.hidden) Plotly.Plots.resize(throwPlot);
+    };
+
+    /** Draw the new trajectory in the page using the local Plotly library. */
+    async function displayThrow(reply) {
+      throwResult.textContent = reply.summary;
+      throwPng.src = "data:image/png;base64," + reply.png;
+      throwPng.hidden = false;
+      if (!reply.plot) return;
+      if (!window.Plotly) return showStaticPlot();
+      throwPlot.hidden = false;
+      try {
+        await Plotly.newPlot(throwPlot, reply.plot.data, reply.plot.layout, {
+          responsive: true, scrollZoom: true, displaylogo: false,
+        });
+        if (!throwPlot.querySelector("canvas")) return showStaticPlot();
+        throwPlot.on("plotly_webglcontextlost", showStaticPlot);
+        throwPng.hidden = true;
+        switchPlot.textContent = "Show PNG";
+        switchPlot.hidden = false;
+      } catch (error) {
+        console.warn("3D plot failed", error);
+        showStaticPlot();
+      }
+    }
+
+    /** Pause preview requests while both workers capture and transfer the burst. */
+    record.onclick = async () => {
+      paused = true;
+      controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = true;
+      if (throwPlot.data) Plotly.purge(throwPlot);
+      throwPng.hidden = throwPlot.hidden = switchPlot.hidden = true;
+      ballResult.textContent = "";
+      clearPair("Get ready…");
+      let timer;
+      try {
+        for (let seconds = 3; seconds > 0; seconds--) {
+          throwResult.textContent = `Get ready · ${seconds}`;
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          if (sessionEnded) return;
+        }
+        stereoMessage.textContent = throwResult.textContent = "Throw now!";
+        timer = setTimeout(() => {
+          stereoMessage.textContent = throwResult.textContent = "Transferring and tracking on the Mac…";
+        }, __THROW_SECONDS__ * 1000);
+        const reply = await boardRequest("throw", stereoSession);
+        if (sessionEnded) return;
+        await displayThrow(reply);
+      } catch (error) {
+        throwResult.textContent = error.message;
+      } finally {
+        clearTimeout(timer);
+        controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = sessionEnded;
+        if (!sessionEnded) resumeLive();
+      }
+    };
 
     /** Keep the annotated still visible until the user resumes the live pair. */
     document.getElementById("ballForm").onsubmit = async event => {
@@ -687,7 +777,7 @@
       const response = await fetch(action, {
         method: "POST", headers: {"X-Viewer": action}, body: JSON.stringify(data)
       });
-      if (!response.ok) throw Error("Cannot reach the calibration session.");
+      if (!response.ok) throw Error("Cannot reach the camera session.");
       const reply = await response.json();
       if (reply.error) throw Error(reply.error);
       return reply;

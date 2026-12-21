@@ -11,12 +11,14 @@ import threading
 import time
 from contextlib import ExitStack
 
-# ID zero carries a preview JPEG. A positive capture ID carries a full BGR image.
+# ID zero carries a preview. Positive IDs identify a still or throw request.
 # Both include metadata from the very same camera request.
 # Camera ID, byte count, sensor time (ns), frame duration (µs), exposure (µs),
 # focus (D), analogue gain, red and blue gains, capture ID.
 FRAME_HEADER = struct.Struct("!BIQIIffffI")
-STREAM_SIGNATURE = b"BENCAM05"
+STREAM_SIGNATURE = b"BENCAM06"
+THROW_SECONDS = 5
+THROW_END = b"done"
 WIDTH, HEIGHT = 1536, 864
 PREVIEW_SIZE = (768, 432)
 FPS_OPTIONS = tuple(range(50, 121, 10))
@@ -120,6 +122,32 @@ def frame_header(camera_id, size, metadata, snapshot=0):
     )
 
 
+class ThrowRequest:
+    """Give both workers the same recording deadline, independent of SSH speed."""
+
+    def __init__(self, capture_id):
+        """Start a short burst as soon as the Mac sends the trigger."""
+        self.capture_id = capture_id
+        self.deadline = time.monotonic() + THROW_SECONDS
+
+    def record(self, camera, camera_id, encode):
+        """Buffer full-size JPEGs on the Pi, then transfer them in sensor order."""
+        packets = []
+        while time.monotonic() < self.deadline and not stop_requested.is_set():
+            request = camera.capture_request()
+            try:
+                metadata = request.get_metadata()
+                image = request.make_array("main")
+            finally:
+                request.release()
+            jpeg = encode(image, quality=90, colorspace="BGR")
+            header = frame_header(camera_id, len(jpeg), metadata, self.capture_id)
+            packets.append(header + jpeg)
+        for packet in packets:
+            send_packet(packet)
+        send_packet(frame_header(camera_id, len(THROW_END), {}, self.capture_id) + THROW_END)
+
+
 class SnapshotRequest:
     """Collect both camera buffers before a large transfer can block either worker."""
 
@@ -151,11 +179,14 @@ def forward_frames(camera, camera_id):
                 # Read the shared trigger once. Each worker answers a request once.
                 trigger = snapshot_request
                 snapshot = trigger if trigger is not last_capture else None
-                image = request.make_array("main" if snapshot else "lores")
+                if not isinstance(snapshot, ThrowRequest):
+                    image = request.make_array("main" if snapshot else "lores")
             finally:
                 request.release()
-            # RGB888 has BGR byte order. Only the preview uses lossy compression.
-            if snapshot:
+            if isinstance(snapshot, ThrowRequest):
+                last_capture = snapshot
+                snapshot.record(camera, camera_id, encode_jpeg)
+            elif snapshot:
                 last_capture = snapshot
                 pixels = image.tobytes()
                 header = frame_header(camera_id, len(pixels), metadata, snapshot.capture_id)
@@ -182,6 +213,9 @@ def listen_for_controls(cameras):
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
             command = json.loads(line)
+            if "throw" in command:
+                snapshot_request = ThrowRequest(command["throw"])
+                continue
             if "capture" in command:
                 snapshot_request = SnapshotRequest(command["capture"])
                 continue

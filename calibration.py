@@ -282,6 +282,7 @@ class RectifiedPreview:
     def __init__(self, path):
         """Scale the saved lens matrices to the preview's matching field of view."""
         report = json.loads(path.read_text())
+        self.report = report
         board = report["board"]
         if board["image_size"] != [WIDTH, HEIGHT] or board["rotation_deg"] != 180:
             raise ValueError(

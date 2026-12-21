@@ -1,10 +1,10 @@
 # Two camera views of a ping-pong throw
 
-The goal of this project is to track an orange ping-pong ball in 3D. A single camera shows where the ball appears in a picture, but it’s hard to tell how far away it is. Two cameras see the ball from slightly different angles. Eventually, we can use that difference to estimate its position in space.
+The goal of this project is to track an orange ping-pong ball in 3D. A single camera shows where the ball appears in a picture, but it’s hard to tell how far away it is. Two cameras see the ball from slightly different angles. The Mac uses that difference to estimate the ball’s position in space.
 
 The first step is to find out whether **both cameras can see the whole throw**. If the ball leaves one view halfway through its flight, we lose the second angle we need to estimate depth. This viewer puts both feeds side by side on a Mac so we can adjust the camera positions and check the overlap before collecting any data.
 
-The Mac uses matched checkerboard photographs to calculate how the cameras are positioned relative to each other. The website shows either the original feeds or a rectified pair with matching horizontal guides. It can measure a stationary orange ball in 3D. Video recording and tracking throws come later.
+The Mac uses matched checkerboard photographs to calculate how the cameras are positioned relative to each other. The website shows either the original feeds or a rectified pair with matching horizontal guides. It can measure a stationary ball or record a throw for offline 3D tracking.
 
 ## How a frame gets from the Pi to the browser
 
@@ -32,7 +32,7 @@ The frame rate menu changes both cameras together from 50 to 120 fps in steps of
 
 Both cameras share one Pi, so their IPv4 sync messages can stay on its loopback interface (`lo`) even when SSH uses IPv6. [setup-sync.sh](setup-sync.sh) installs a small systemd service on the Pi that restores the route for `239.255.255.250/32` at each boot. The route applies to all Pi traffic sent to that address.
 
-To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. The Pi sends full-resolution pixels only for checkerboard captures and stationary ball measurements.
+To reduce the amount of data sent over SSH, the Pi compresses a **768 × 432** preview from each camera as a JPEG. Each image travels with its camera number, sensor timestamp and camera settings. Checkerboard captures and stationary measurements use uncompressed full-resolution images. Throws use full-resolution JPEGs.
 
 ### Why we use a floodlight and 100 fps
 
@@ -99,3 +99,11 @@ X points right, Y down and Z forward. The optional known depth is measured along
 ### Current depth measurements
 
 Across 14 captures of the stationary ball at roughly 70 cm, the measured depth ranged from 704.4 to 706.4 mm. The readings varied by **up to about 2 mm**. This measures repeatability at one position. Establishing absolute depth error requires comparison with an independently measured distance.
+
+### Recording and tracking a throw
+
+**Record throw** in the rectified view starts a three-second countdown. At **Throw now!** the Pi pauses the preview and buffers five seconds of 1536 × 864 JPEGs at quality 90 in memory. It then sends both sequences to the Mac over SSH. Short exposures help keep the ball round enough to detect. At 8 m/s the ball moves 4 mm during a 500 µs exposure.
+
+The Mac saves the images, frame metadata and a copy of the calibration in `throws/<throw_id>/`. Git ignores these folders. [throw.py](throw.py) pairs the original images by sensor timestamp using the selected threshold, finds the ball in each image and triangulates its centre. The viewer reports the number of matched pairs per second of recording and how many yielded a 3D position.
+
+`track.csv` covers the whole recording, including any time the ball is held still. Each pair uses the midpoint of its sensor timestamps. The file includes elapsed seconds, XYZ in metres relative to camera 0, signed skew in microseconds and a quality flag. Missing frames, timing failures and unreliable detections leave gaps. The interactive graph in the viewer and `path.html` supports dragging to rotate, scrolling to zoom and hovering over a point to see its time and position. The toolbar allows panning and resetting the view. The HTML works offline and `path.png` keeps a static copy. Both plots use colour for time and put −Y on the vertical axis so the ball rises on screen as it rises in the room.

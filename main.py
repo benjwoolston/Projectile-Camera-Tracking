@@ -1,6 +1,7 @@
 """Local dual-camera viewer with Mac-side calibration and stereo previews."""
 
 import argparse
+import base64
 import http.server
 import json
 import os
@@ -28,6 +29,7 @@ from cameras import (
     HEIGHT,
     PREVIEW_SIZE,
     STREAM_SIGNATURE,
+    THROW_SECONDS,
     WIDTH,
     exposure_controls,
     rate_controls,
@@ -287,7 +289,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                         feed.change_rate(self.server.fps)
                     if self.server.pairs is not None:
                         self.server.pairs.change_rate(self.server.fps)
-            elif "capture" not in command:
+            elif "auto" in command:
                 self.server.settings = command
 
     def calibration_request(self, action, data):
@@ -298,14 +300,30 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         if not server.calibration_lock.acquire(blocking=False):
             return self.send("application/json", b'{"error":"Another check is running. Retry."}')
         try:
-            if action in ("capture", "measure") and any(feed.waiting_fps for feed in feeds):
+            if action in ("capture", "measure", "throw") and any(feed.waiting_fps for feed in feeds):
                 raise ValueError("Wait for both cameras to reach the selected rate.")
-            if action == "measure":
+            if action in ("measure", "throw"):
                 from ball import measure_ball
 
                 calibration = server.rectifier
                 if calibration is None or calibration.session != data:
                     raise ValueError("Reopen the rectified view to load the current calibration.")
+                if action == "throw":
+                    from throw import record, track
+
+                    if not server.pairs.fresh_pair():
+                        raise ValueError("Wait for fresh synchronised pairs before recording.")
+                    folder = record(server.snapshots, self.send_command, calibration,
+                                    server.fps, server.pairs.limit_us)
+                    # The intentional preview pause is not a run of dropped frames.
+                    with frame_available:
+                        for feed in feeds:
+                            feed.change_rate(server.fps)
+                        server.pairs.change_rate(server.fps)
+                    result = track(folder)
+                    png = (folder / "path.png").read_bytes()
+                    result["png"] = base64.b64encode(png).decode("ascii")
+                    return self.send("application/json", json.dumps(result).encode())
                 frames = server.snapshots.capture(self.send_command, server.pairs.limit_us)
                 result = measure_ball(frames, calibration)
                 return self.send("application/json", json.dumps(result).encode())
@@ -334,11 +352,11 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 server.rectifier = None  # Rebuild the maps on the next rectified view.
             result["count"] = board.count
         except ImportError:
-            result = {"error": "OpenCV missing. Run .venv/bin/python main.py on the Mac."}
+            result = {"error": "Missing Mac dependencies. Install requirements.txt in the project environment."}
         except (ValueError, TypeError, KeyError) as error:
             result = {"error": str(error)}
         except OSError as error:
-            result = {"error": f"Could not read or save calibration data. {error}"}
+            result = {"error": f"Could not read or save session data. {error}"}
         finally:
             server.calibration_lock.release()
         self.send("application/json", json.dumps(result).encode())
@@ -346,7 +364,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Accept only the local viewer's stop, pairing and camera control requests."""
         action = self.headers.get("X-Viewer")
-        board_actions = ("new-board", "check-board", "capture", "solve", "measure")
+        board_actions = ("new-board", "check-board", "capture", "solve", "measure", "throw")
         if action not in ("controls", "fps", "threshold", "stop", *board_actions) or self.path != session_path + action:
             return self.send_error(403)
         if action == "stop":
@@ -418,6 +436,12 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             settings = json.dumps(dict(self.server.settings, fps=self.server.fps)).encode()
             page = self.server.page.replace(b"__CONTROLS__", settings)
             return self.send("text/html; charset=utf-8", page)
+        if resource == "plotly.js":
+            try:
+                from plotly.offline import get_plotlyjs
+            except ImportError:
+                return self.send_error(404)
+            return self.send("application/javascript", get_plotlyjs().encode())
         if resource == "stats":
             stats = status(self.server.pairs)
             stats["fps"] = self.server.fps
@@ -594,6 +618,7 @@ def main():
     page = (ROOT / "index.html").read_text()
     page = page.replace("__GEOMETRY__", geometry).replace("__FPS_OPTIONS__", json.dumps(FPS_OPTIONS))
     page = page.replace("__SYNC_ENABLED__", json.dumps(not options.no_sync))
+    page = page.replace("__THROW_SECONDS__", str(THROW_SECONDS))
 
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop_requested.set())
