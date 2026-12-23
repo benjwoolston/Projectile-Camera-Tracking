@@ -2,6 +2,14 @@
 
 I built a stereo camera system to measure the flight of an orange ping-pong ball. I can record a five-second throw, rotate the resulting 3D path and replay the ball’s movement against a scan of the room.
 
+## Starting the viewer on my Mac
+
+I run `.venv/bin/python main.py` from the project folder and choose **1** to connect to the Raspberry Pi or **2** to view previous recordings. I can skip the menu with `--live` or `--offline`.
+
+Option 2 refreshes **Saved throws** from the current recordings in `throws/`. Archived recordings are excluded. This works with the Pi switched off. I can also double-click `throws/index.html` to reopen the last list. I select a date and switch between **3D replay**, **Camera 0** and **Camera 1**. When there are no measured positions I can still watch the original footage.
+
+I keep replays generated from older CSV files in `throws/offline/`.
+
 ## Project timeline
 
 | Stage | Goal | Achievement or next step |

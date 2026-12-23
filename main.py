@@ -546,6 +546,9 @@ def parse_options(argv=None):
         "--auto-exposure", action=argparse.BooleanOptionalAction, default=True,
         help="Automatically adjust exposure and gain at startup (enabled by default)",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="Open saved throws without SSH or cameras")
+    mode.add_argument("--live", action="store_true", help="Connect directly to the Raspberry Pi")
     parser.add_argument("--no-sync", action="store_true", help="Preview independently without pairing")
     parser.add_argument("--fps", type=int, choices=FPS_OPTIONS, default=DEFAULT_FPS, help="Initial rate for both cameras")
     parser.add_argument("--no-browser", action="store_true")
@@ -628,9 +631,38 @@ def run_viewer(server, options):
         server.shutdown()
 
 
+def startup_mode(options):
+    """Choose a mode before opening any network connections."""
+    if options.offline:
+        return "offline"
+    if options.live or options.batch:
+        return "live"
+    print("1. Connect to the Raspberry Pi")
+    print("2. View previous recordings")
+    while True:
+        try:
+            choice = input("Choose 1 or 2 (q to quit) > ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if choice in ("1", "2", "q"):
+            return {"1": "live", "2": "offline", "q": None}[choice]
+
+
 def main():
-    """Prepare the page and start the viewer on an available local port."""
+    """Open saved recordings or start the live viewer."""
     options = parse_options()
+    mode = startup_mode(options)
+    if mode is None:
+        return 0
+    if mode == "offline":
+        from recordings import build_library
+
+        page = build_library(ROOT)
+        print("Recording library:", page)
+        if not options.no_browser:
+            webbrowser.open(page.as_uri())
+        return 0
+
     geometry = f"Sensor {WIDTH} × {HEIGHT} · Preview {PREVIEW_SIZE[0]} × {PREVIEW_SIZE[1]}"
     page = (ROOT / "index.html").read_text()
     page = page.replace("__GEOMETRY__", geometry).replace("__FPS_OPTIONS__", json.dumps(FPS_OPTIONS))

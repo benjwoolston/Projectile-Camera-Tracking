@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Saved throws</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#0c1113;color:#edf5f5;font:15px/1.5 system-ui}
+main{max-width:1800px;margin:auto;padding:24px;display:grid;grid-template-columns:262px minmax(0,1fr);gap:26px}
+h1{font-size:26px;letter-spacing:-.04em;margin:0}
+h2{font-size:19px;margin:0}
+p{color:#a8baba;margin:4px 0}
+small{display:block;color:#9cafb1;margin-top:4px}
+button,a{font:inherit;font-size:14px;border:1px solid #37474a;background:#192326;color:inherit;border-radius:8px;padding:8px 12px;cursor:pointer;text-decoration:none}
+button:hover,a:hover{border-color:#86dbc4}
+button[aria-pressed=true]{background:#9fe7d0;color:#10211d}
+nav{display:grid;gap:6px;margin-top:16px;max-height:calc(100dvh - 125px);overflow:auto}
+nav button{text-align:left;font-weight:600;font-variant-numeric:tabular-nums}
+nav button[aria-pressed=true] small{color:#254d45}
+header,#controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{min-height:68px;margin-bottom:14px}
+header div{margin-right:auto}
+iframe,#footage{border:1px solid #304045;border-radius:12px;background:#080c0d;width:100%;height:calc(100dvh - 132px);min-height:420px;display:block}
+#footage{display:flex;flex-direction:column;overflow:hidden}
+img{width:100%;min-height:0;object-fit:contain;flex:1}
+#controls{padding:14px;background:#152022}
+input{flex:1;min-width:100px;accent-color:#9fe7d0}
+output{font-variant-numeric:tabular-nums;color:#9fe7d0}
+#message{padding:10px}
+@media(max-width:850px){main{grid-template-columns:1fr;padding:12px;gap:12px}nav{display:flex;overflow:auto}nav button{min-width:205px}iframe,#footage{height:68dvh}header div{width:100%}}
+</style>
+<main>
+<aside>
+  <h1>Saved throws</h1>
+  <p id="summary"></p>
+  <nav aria-label="Recordings"></nav>
+</aside>
+<section>
+  <header>
+    <div><h2 id="name"></h2><p id="stats"></p></div>
+    <button id="replay">3D replay</button>
+    <button id="left">Camera 0</button>
+    <button id="right">Camera 1</button>
+    <a id="open" target="_blank" rel="noopener">Open replay ↗</a>
+  </header>
+  <iframe hidden title="3D throw replay"></iframe>
+  <div id="footage" hidden>
+    <img alt="Recorded camera frame">
+    <p id="message" hidden>Frame unavailable</p>
+    <div id="controls">
+      <button id="play">▶ Play</button>
+      <input type="range" aria-label="Recorded frame" min="0" value="0">
+      <output></output>
+    </div>
+  </div>
+</section>
+</main>
+<script>
+const recordings=__RECORDINGS__;
+const $=s=>document.querySelector(s);
+const frame=$("iframe"), image=$("img"), slider=$("input"), play=$("#play");
+const modes=[$("#replay"),$("#left"),$("#right")];
+let current, stream, animation, position=0;
+function pause(){
+  cancelAnimationFrame(animation);
+  animation=null;
+  play.textContent="▶ Play";
+}
+function show(i){
+  slider.value=i;
+  const [ms,file]=stream[i];
+  image.src=current.path+file;
+  $("output").textContent=(ms/1000).toFixed(3)+" s · "+(i+1)+"/"+stream.length;
+}
+image.onerror=()=>$("#message").hidden=false;
+image.onload=()=>$("#message").hidden=true;
+slider.oninput=()=>{pause();position=stream[+slider.value][0];show(+slider.value)};
+play.onclick=()=>{
+  if(animation!=null) return pause();
+  let i=+slider.value;
+  if(i===stream.length-1)i=0;
+  const start=performance.now()-stream[i][0];
+  play.textContent="Ⅱ Pause";
+  function tick(now){
+    while(i+1<stream.length && stream[i+1][0]<=now-start)i++;
+    if(i!==+slider.value && (image.complete || i===stream.length-1))show(i);
+    position=stream[i][0];
+    if(i===stream.length-1)pause();
+    else animation=requestAnimationFrame(tick);
+  }
+  animation=requestAnimationFrame(tick);
+};
+function mode(index){
+  pause();
+  modes.forEach((b,i)=>b.setAttribute("aria-pressed",i===index));
+  frame.hidden=index!==0;
+  $("#footage").hidden=index===0;
+  if(!index){frame.src=current.replay;return}
+  frame.removeAttribute("src");
+  stream=current.cameras[index-1];
+  slider.max=stream.length-1;
+  const i=stream.findIndex(([ms])=>ms>=position);
+  show(i<0?stream.length-1:i);
+}
+modes.forEach((b,i)=>b.onclick=()=>mode(i));
+function select(item,button){
+  current=item;
+  position=0;
+  document.querySelectorAll("nav button").forEach(b=>b.setAttribute("aria-pressed",b===button));
+  $("#name").textContent=item.label;
+  $("#stats").textContent=item.fps+" fps · "+item.count+" measured positions";
+  $("#open").hidden=modes[0].hidden=!item.replay;
+  $("#open").href=item.replay||"";
+  modes[1].hidden=!item.cameras[0]?.length;
+  modes[2].hidden=!item.cameras[1]?.length;
+  const available=modes.findIndex(b=>!b.hidden);
+  if(available>=0)mode(available);
+  else {pause();frame.hidden=$("#footage").hidden=true;$("#stats").textContent="No playable frames"}
+}
+function list(items){
+  $("#summary").textContent=items.length ? items.length+" recordings · Offline" : "No saved throws yet";
+  $("section").hidden=!items.length;
+  for(const item of items){
+    const button=document.createElement("button"), info=document.createElement("small");
+    button.textContent=item.label;
+    info.textContent=(item.replay?"3D · "+item.count+" points":"Camera footage");
+    button.append(info);
+    button.onclick=()=>select(item,button);
+    $("nav").append(button);
+  }
+  $("nav button")?.click();
+}
+list(recordings);
+</script>
+</html>
