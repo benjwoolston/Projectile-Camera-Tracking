@@ -85,6 +85,29 @@ class DetailTests(unittest.TestCase):
         np.testing.assert_allclose(points[:, 2], 3)
         np.testing.assert_array_equal(xyz, original)
 
+    def test_floor_strip(self):
+        """Fill a 30 cm strip on a sloping floor but leave a wide break open."""
+        x, z = np.mgrid[-1:1:0.008, 2:3:0.008].reshape(2, -1)
+        keep = (abs(x + 0.5) > 0.15) & (abs(x - 0.4) > 0.32)
+        xyz = np.column_stack((x, 0.4 + 0.03 * z, z))[keep]
+        rgb = np.full(xyz.shape, 120, np.uint8)
+        normal = np.array([0., 1., -0.03])
+        normal /= np.linalg.norm(normal)
+        floor = (np.array([0., 0.4, 0.]), normal, None)
+        cal = SimpleNamespace(
+            rectification_0=np.eye(3),
+            disparity_to_3d=np.array(
+                [[1, 0, 0, -90], [0, 1, 0, -60], [0, 0, 0, 150], [0, 0, 2.5, 0]]
+            ),
+        )
+        photo = np.full((120, 180, 3), 165, np.uint8)
+        empty = (xyz[:0], rgb[:0], np.empty((0, 2), int))
+        points, colours, _ = next(bridge_surfaces(xyz, rgb, empty, [floor], photo, cal))
+        self.assertTrue((abs(points[:, 0] + 0.5) < 0.01).any())
+        self.assertFalse((abs(points[:, 0] - 0.4) < 0.2).any())
+        np.testing.assert_allclose(points[:, 1], 0.4 + 0.03 * points[:, 2])
+        self.assertTrue((colours == 165).all())
+
     def test_angled_panel(self):
         """A moving door gets its own sloped surface in front of the wall."""
         y, x = np.indices((32, 40))

@@ -92,7 +92,7 @@ def signed_offsets(views, calibration, block=7, enhance=False, scale=1):
 
 def clean_depth(depth):
     """Reject small depth islands and fill short gaps between similar depths in mm."""
-    # Avoid letting a few extremely distant matches stretch the whole graph.
+    # Avoid letting a few extremely distant matches stretch the whole view.
     depth = np.where((depth >= 400) & (depth <= 6000), depth, 0).astype(np.int16)
     if not depth.any():
         return depth, depth > 0
@@ -185,7 +185,7 @@ def saved_scan(calibration):
     scans = calibration.path.parent / "scans"
     for path in sorted(scans.glob("*/room.npz"), reverse=True):
         if path.parent.name.endswith("-high"):
-            continue  # Keep old full-resolution scans out of new throw graphs.
+            continue  # Keep old full-resolution scans out of new throw replays.
         if (
             json.loads((path.parent / "calibration.json").read_text())
             == calibration.report

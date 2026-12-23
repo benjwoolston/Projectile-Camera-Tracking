@@ -11,7 +11,7 @@ import numpy as np
 from calibration import RectifiedPreview
 from cameras import PREVIEW_SIZE
 from room import load_room
-from throw import interactive_path
+from detail import save_compact_view
 
 WIDTH, HEIGHT = (size // 2 for size in PREVIEW_SIZE)
 
@@ -103,7 +103,7 @@ def compare(paths, output):
         xyz, rgb = cloud
         np.savez_compressed(folder / "room.npz", xyz=xyz, rgb=rgb)
         (folder / "calibration.json").write_text(json.dumps(calibration.report))
-        interactive_path(folder, [], cloud)
+        save_compact_view(folder, cloud)
         print(
             f"{count} scan{'s' if count > 1 else ''} · {len(xyz):,} points · {len(xyz) / (WIDTH * HEIGHT):.2%} coverage"
         )

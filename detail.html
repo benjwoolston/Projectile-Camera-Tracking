@@ -43,15 +43,17 @@
 <aside hidden>
   <h1>Inspect room</h1>
   <p>__LABEL__</p>
-  <div id="cameras">
-    <button data-camera="0">Camera 0</button>
-    <button data-camera="1">Camera 1</button>
+  <div id="references">
+    <div id="cameras">
+      <button data-camera="0">Camera 0</button>
+      <button data-camera="1">Camera 1</button>
+    </div>
+    <label id="comparison">3D <input type="range" id="blend" min="0" max="100" value="0" aria-label="Photo opacity"> Photo</label>
+    <h2>Inspect a region</h2>
+    <p>Drag a box on camera 0 to isolate a surface. Black gaps have no reconstruction.</p>
+    <canvas id="camera"></canvas>
+    <button id="all">Whole room</button>
   </div>
-  <label id="comparison">3D <input type="range" id="blend" min="0" max="100" value="0" aria-label="Photo opacity"> Photo</label>
-  <h2>Inspect a region</h2>
-  <p>Drag a box on camera 0 to isolate a surface. Black gaps have no reconstruction.</p>
-  <canvas id="camera"></canvas>
-  <button id="all">Whole room</button>
   <label><input type="checkbox" id="fill" checked> Show estimated surfaces</label>
   <div id="furniture"><label><input type="checkbox" id="shell" checked> Include inferred furniture faces</label></div>
   <output id="count"></output>
@@ -81,7 +83,7 @@
 </footer>
 <script>
   const [width, height] = __SIZE__;
-  const {rotation:r, focal, cx:principalX, cy:principalY, baseline, shift, inferred} = __PROJECTION__;
+  const {rotation:r, focal, cx:principalX, cy:principalY, baseline, shift, inferred, hasPhotos} = __PROJECTION__;
   const blend = document.querySelector("#blend");
   const comparison = document.querySelector("#comparison");
   let camera = null;
@@ -106,10 +108,13 @@
   const ctx = canvas.getContext("2d");
   const photo = new Image();
   photo.onload = () => { ctx.drawImage(photo, 0, 0); redraw(); };
-  photo.src = "data:image/jpeg;base64,__PHOTO__";
   const right = new Image();
   right.onload = redraw;
-  right.src = "data:image/jpeg;base64,__RIGHT__";
+  document.querySelector("#references").hidden = !hasPhotos;
+  if (hasPhotos) {
+    photo.src = "data:image/jpeg;base64,__PHOTO__";
+    right.src = "data:image/jpeg;base64,__RIGHT__";
+  }
 
   /** Decode the packed point arrays once for all selections. */
   function unpack(encoded, Type) {
@@ -146,7 +151,7 @@
     const low = [Infinity,Infinity,Infinity], high = [-Infinity,-Infinity,-Infinity];
     for (let i=0; i<selected.length; i++) {
       const u=uv[2*i], v=uv[2*i+1];
-      if (u<x0 || u>x1 || v<y0 || v>y1) continue;
+      if (hasPhotos && (u<x0 || u>x1 || v<y0 || v>y1)) continue;
       selected[total++] = i;
       if (i<measured) stereo++;
       for (let k=0; k<3; k++) {
@@ -172,19 +177,30 @@
     }
     yaw = 0;
     pitch = camera===null ? 0.28 : 0;
-    // Keep the same scale as the graph rotates.
+    // Keep the same scale as the room rotates.
     const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
     let left=Infinity, right=-Infinity, top=Infinity, bottom=-Infinity;
-    for (let n=0; n<total; n++) {
-      const j=3*selected[n];
-      const x=xyz[j]-centre[0], y=xyz[j+1]-centre[1], z=xyz[j+2]-centre[2];
+    function include(x,y,z) {
       const u=x*c+z*s, v=y*cp-(z*c-x*s)*sp;
       left=Math.min(left,u);
       right=Math.max(right,u);
       top=Math.min(top,v);
       bottom=Math.max(bottom,v);
     }
-    bounds = total ? [Math.max(0.01,right-left),Math.max(0.01,bottom-top),
+    for (let n=0; n<total; n++) {
+      const j=3*selected[n];
+      include(xyz[j]-centre[0],xyz[j+1]-centre[1],xyz[j+2]-centre[2]);
+    }
+    if (!xyz.length && trajectory) {
+      inspect.hidden=true;
+      const points=trajectory.filter(row=>row[1]!==null);
+      centre=[1,2,3].map(k=>{
+        const values=points.map(row=>row[k]);
+        return (Math.min(...values)+Math.max(...values))/2;
+      });
+      for (const [,x,y,z] of points) include(x-centre[0],y-centre[1],z-centre[2]);
+    }
+    bounds = Number.isFinite(left) ? [Math.max(0.01,right-left),Math.max(0.01,bottom-top),
                       (left+right)/2,(top+bottom)/2] : [1,1,0,0];
     zoom = 1;
     panX = panY = 0;

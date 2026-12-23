@@ -1,7 +1,6 @@
 """Local dual-camera viewer with Mac-side calibration and stereo previews."""
 
 import argparse
-import base64
 import http.server
 import json
 import os
@@ -330,10 +329,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                     result = track(folder)
                     if result["replay"]:
                         server.replay_folder = folder
-                        result.pop("plot")
                         result["replay"] = folder.name
-                    png = (folder / "path.png").read_bytes()
-                    result["png"] = base64.b64encode(png).decode("ascii")
                     return self.send("application/json", json.dumps(result).encode())
                 frames = server.snapshots.capture(self.send_command, server.pairs.limit_us)
                 result = measure_ball(frames, calibration)
@@ -453,20 +449,13 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             page = self.server.page.replace(b"__CONTROLS__", settings)
             return self.send("text/html; charset=utf-8", page)
         replay = getattr(self.server, "replay_folder", None)
-        if replay and resource in (f"{replay.name}/replay.html", f"{replay.name}/path.html"):
-            return self.send("text/html; charset=utf-8",
-                             (replay / resource.split("/")[1]).read_bytes(), embed=True)
+        if replay and resource == f"{replay.name}/replay.html":
+            return self.send("text/html; charset=utf-8", (replay / "replay.html").read_bytes(), embed=True)
         if resource == "detail.html":
             scan = getattr(self.server, "room_scan", None)
             if not scan or not scan.with_name("detail.html").is_file():
                 return self.send_error(404)
             return self.send("text/html; charset=utf-8", scan.with_name("detail.html").read_bytes(), embed=True)
-        if resource == "plotly.js":
-            try:
-                from plotly.offline import get_plotlyjs
-            except ImportError:
-                return self.send_error(404)
-            return self.send("application/javascript", get_plotlyjs().encode())
         if resource == "stats":
             stats = status(self.server.pairs)
             stats["fps"] = self.server.fps
@@ -646,7 +635,6 @@ def main():
     page = (ROOT / "index.html").read_text()
     page = page.replace("__GEOMETRY__", geometry).replace("__FPS_OPTIONS__", json.dumps(FPS_OPTIONS))
     page = page.replace("__SYNC_ENABLED__", json.dumps(not options.no_sync))
-    page = page.replace("/* PLAYBACK */", (ROOT / "playback.js").read_text())
     page = page.replace("__THROW_SECONDS__", str(THROW_SECONDS))
 
     for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):

@@ -34,7 +34,7 @@ Camera 1 ─┘                                      └─ Camera 1 view
 | [calibration.py](calibration.py) | Calculate lens geometry and align the two views |
 | [ball.py](ball.py) | Find the ball’s centre in both images and triangulate its position |
 | [room.py](room.py) and [detail.py](detail.py) | Reconstruct the visible room and compare the point cloud with both camera views |
-| [throw.py](throw.py) and [playback.js](playback.js) | Save the track, plot it in 3D and replay it at the recorded times |
+| [throw.py](throw.py) and [detail.html](detail.html) | Save the track and replay it in 3D at the recorded times |
 
 ## How I capture a stereo pair
 
@@ -132,7 +132,7 @@ When I have a matching full scan and valid ball readings, **Record throw** opens
 
 I draw the path over the room so it stays visible through walls and furniture as I rotate the view. The marker shows the centre of the ball. Its screen size is fixed. The room does not change the ball coordinates or establish that a collision occurred.
 
-**Open graph** keeps the compact Plotly graph with time colouring, layer controls and coordinate hover. I save it as `path.html` alongside the static `path.png`. I use the compact graph as the main view when a full scan is unavailable.
+I use the same replay viewer for older compact scans. If the recording has too little background detail to reconstruct the room, I can still replay the measured trajectory on its own.
 
 ## How I reconstruct the room
 
@@ -150,7 +150,7 @@ I open **Inspect detail** or the saved `detail.html`. I drag to rotate the room,
 
 Under **Inspect**, I select either camera and move the slider between the projected cloud and its rectified photo. I can drag a box on the camera 0 thumbnail to isolate furniture and select two stereo points to measure their separation. I compare both photos because a point at the wrong depth can still look correct from the first camera. Checking real dimensions with a tape measure remains essential.
 
-I keep estimates separate from stereo points. I fit walls and floors, preserve shallow door relief and check visible fill against camera 1. On sloping surfaces I use the fitted plane to avoid spreading a nearby depth horizontally across the floor. I bridge small gaps on the fitted surface within 75 mm of support. I use a 5 mm sampling grid on side walls to retain door detail at steep angles and 8 mm on other planes. I reduce the effect of projecting trim with distance from its measurements.
+I keep estimates separate from stereo points. I fit walls and floors, preserve shallow door relief and check visible fill against camera 1. On sloping surfaces I use the fitted plane to avoid spreading a nearby depth horizontally across the floor. I bridge small gaps on the fitted surface within 75 mm of support. On the floor I also fill strips up to 50 cm wide where floor samples support both sides. I follow the fitted slope and use the camera photo for colour unless a foreground object blocks the floor. I use a 5 mm sampling grid on side walls to retain door detail at steep angles and 8 mm on other planes. I reduce the effect of projecting trim with distance from its measurements.
 
 Where a broad rectangular face has a measured side, I use the side to estimate its depth and the front edges to infer a top, underside, sides and back. The colour comes from the visible rim. **Include inferred furniture faces** hides or shows that assumption. **Show estimated surfaces** switches all fill off or on. Neither type of estimate can be selected for measurement. A single viewpoint can miss thin objects, reflective surfaces and anything outside the overlap.
 
@@ -158,16 +158,16 @@ Where a broad rectangular face has a measured side, I use the side to estimate i
 
 I save the five original BGR pairs in `pairs.npy` and the full point cloud and both reference photos in `detail.npz`. The arrays for direct matches and estimates are separate. The last `inferred_count` estimates describe hidden furniture faces. The compact `room.npz` keeps one point per occupied 4 × 4 full-resolution tile, preferring stereo. I sample hidden faces separately in 16 mm cubes because they share image pixels with the front. I report stereo and estimated tile coverage separately. Grid spacing controls display density. It cannot establish accuracy.
 
-The latest successful scan for the same calibration is reused after restart. Scans live in `calibration_data/<session>/scans/` with an interactive graph, PNG, calibration and point cloud. Each throw gets a copy of its scan. Moving the rig or rearranging the room calls for a new scan. Changing the cameras’ relative positions or focus also requires recalibration.
+The latest successful scan for the same calibration is reused after restart. Scans live in `calibration_data/<session>/scans/` with the interactive room viewer, calibration and point cloud. Each throw gets a copy of its scan. Moving the rig or rearranging the room calls for a new scan. Changing the cameras’ relative positions or focus also requires recalibration.
 
-Without a saved scan, the Mac uses up to seven pairs from the recording to estimate the background. The graph uses the front scan to estimate the floor and walls where enough points agree on a plane. It filters detached clusters and allows connected recesses up to 30 cm behind the fitted back wall. The original scan stays unchanged.
+Without a saved scan, the Mac uses up to seven pairs from the recording to estimate the background. The reconstruction uses the front scan to estimate the floor and walls where enough points agree on a plane. It filters detached clusters and allows connected recesses up to 30 cm behind the fitted back wall. The original scan stays unchanged.
 
 I fit the floor away from the back wall when there is enough support, assuming the two meet near a right angle. If a stereo match falls below that floor, I can use its viewing direction and colour to estimate a floor point within 45 cm of observed support. These estimates appear under **Estimated fill**.
 
 ### Comparing repeated scans
 
-I use [combine_scans.py](combine_scans.py) to compare five compact scans from a fixed rig and an unchanged scene. I match points by their original 2 × 2 image tiles. Other scans fill missing tiles. I give more weight to readings closer to the median depth and reject outliers. If the readings disagree, nearby depths help select a consistent surface. I leave a gap when none fits. I fit walls and floors only after combining the points for each graph. I save the results after one, two, three and five scans in a separate experiment folder. The live viewer keeps using individual scans.
+I use [combine_scans.py](combine_scans.py) to compare five compact scans from a fixed rig and an unchanged scene. I match points by their original 2 × 2 image tiles. Other scans fill missing tiles. I give more weight to readings closer to the median depth and reject outliers. If the readings disagree, nearby depths help select a consistent surface. I leave a gap when none fits. I fit walls and floors only after combining the points for each comparison. I save the results after one, two, three and five scans in a separate experiment folder. The live viewer keeps using individual scans.
 
-The earlier scans and the fallback from a recording use a separate surface fit for the graph. New scans carry both layers into playback so the room keeps the geometry I inspected. I can hide the right wall to see the path from the side.
+The earlier scans and the fallback from a recording use a separate surface fit for the replay. New scans carry both layers into playback so the room keeps the geometry I inspected.
 
-I keep scans, recordings and graphs out of Git because they can reveal the inside of the room.
+I keep scans, recordings and replays out of Git because they can reveal the inside of the room.

@@ -109,9 +109,6 @@
     #diagnostics dd { margin: 5px 0 0; line-height: 1.5; }
     #throwResult { overflow-wrap: anywhere; }
     #roomDetail { width: 100%; height: clamp(550px, 80vh, 940px); border: 0; }
-    #throwPlot { display: block; width: 100%; height: clamp(410px, 65vh, 760px); border: 0; margin-top: 12px; }
-    #throwPng { position: static; height: auto; max-width: 900px; margin: 12px auto; }
-    #throwPng[hidden], #throwPlot[hidden] { display: none; }
     .views.single {
       grid-template-columns: minmax(0, 1fr);
       max-width: calc((100vh - 260px) * 16 / 9);
@@ -380,13 +377,9 @@
           <button id="record" type="button" disabled>Record throw · __THROW_SECONDS__ s</button>
           <output id="throwResult" role="status">3 s countdown · Full resolution · Saved on this Mac · Try 500–1000 µs exposure in bright light</output>
           <a id="replayLink" target="_blank" rel="noopener" style="color:#99dfca" hidden>Open replay ↗</a>
-          <a id="graphLink" target="_blank" rel="noopener" style="color:#99dfca" hidden>Open graph ↗</a>
-          <button id="switchPlot" type="button" hidden>Show PNG</button>
         </div>
         <dl id="diagnostics" aria-label="Recording diagnostics" hidden></dl>
         <iframe id="roomDetail" title="Detailed room reconstruction" hidden></iframe>
-        <img id="throwPng" hidden alt="Saved ball trajectory">
-        <div id="throwPlot" hidden aria-label="Interactive 3D ball path"></div>
       </section>
       <form class="row" id="ballForm">
         <label>Known depth (m) <input id="depth" type="number" step="any" min="0.001" placeholder="Optional"></label>
@@ -411,7 +404,6 @@
       ><span>Preview · Record throws in Rectified view<span id="zoomHint"> · Click a view to enlarge</span></span>
     </footer>
   </main>
-  <script async src="plotly.js"></script>
   <script>
     const syncEnabled = __SYNC_ENABLED__;
     const syncLabel = document.getElementById("sync");
@@ -546,11 +538,7 @@
     const diagnostics = document.getElementById("diagnostics");
     const throwResult = document.getElementById("throwResult");
     const roomDetail = document.getElementById("roomDetail");
-    const throwPlot = document.getElementById("throwPlot");
-    const throwPng = document.getElementById("throwPng");
     const replayLink = document.getElementById("replayLink");
-    const graphLink = document.getElementById("graphLink");
-    const switchPlot = document.getElementById("switchPlot");
     const depth = document.getElementById("depth");
     const resume = document.getElementById("resume");
     const ballResult = document.getElementById("ballResult");
@@ -595,7 +583,7 @@
         } else if (info.scan.endsWith("-compact")) {
           scanStatus.textContent = "Room scan " + info.scan.slice(0, 15) + " · Rescan if the room changes.";
         } else {
-          scanStatus.textContent = "Earlier scan loaded · Rescan for a lighter graph.";
+          scanStatus.textContent = "Earlier scan loaded · Rescan for full detail.";
         }
         scan.disabled = record.disabled = measure.disabled = false;
         canvas.hidden = false;
@@ -610,30 +598,8 @@
       }
     }
 
-    /** Keep the PNG available even when the browser cannot draw the 3D view. */
-    function showStaticPlot() {
-      throwPng.hidden = false;
-      throwPlot.hidden = switchPlot.hidden = true;
-      throwResult.textContent += " · 3D display unavailable. Showing saved PNG.";
-    }
-
-    /** Swap views without discarding the current rotation. */
-    switchPlot.onclick = () => {
-      throwPng.hidden = !throwPng.hidden;
-      if (!replayLink.hidden) {
-        roomDetail.hidden = !throwPng.hidden;
-        switchPlot.textContent = roomDetail.hidden ? "Show replay" : "Show PNG";
-        return;
-      }
-      throwPlot.hidden = !throwPng.hidden;
-      switchPlot.textContent = throwPlot.hidden ? "Show 3D" : "Show PNG";
-      if (!throwPlot.hidden) Plotly.Plots.resize(throwPlot);
-    };
-
-    /* PLAYBACK */
-
-    /** Draw the new trajectory in the page using the local Plotly library. */
-    async function displayThrow(reply) {
+    /** Show tracking diagnostics even when no ball was detected. */
+    function displayThrow(reply) {
       throwResult.textContent = reply.summary;
       diagnostics.replaceChildren();
       for (const [label, value] of Object.entries(reply.diagnostics || {})) {
@@ -646,32 +612,10 @@
         diagnostics.append(item);
       }
       diagnostics.hidden = !reply.diagnostics;
-      throwPng.src = "data:image/png;base64," + reply.png;
       if (reply.replay) {
         replayLink.href = reply.replay + "/replay.html";
-        graphLink.href = reply.replay + "/path.html";
         roomDetail.src = replayLink.href;
-        roomDetail.hidden = replayLink.hidden = graphLink.hidden = switchPlot.hidden = false;
-        switchPlot.textContent = "Show PNG";
-        return;
-      }
-      throwPng.hidden = false;
-      if (!reply.plot) return;
-      if (!window.Plotly) return showStaticPlot();
-      throwPlot.hidden = false;
-      try {
-        await Plotly.newPlot(throwPlot, reply.plot.data, reply.plot.layout, {
-          responsive: true, scrollZoom: true, displaylogo: false,
-        });
-        if (!throwPlot.querySelector("canvas")) return showStaticPlot();
-        enablePlayback(throwPlot);
-        throwPlot.on("plotly_webglcontextlost", showStaticPlot);
-        throwPng.hidden = true;
-        switchPlot.textContent = "Show PNG";
-        switchPlot.hidden = false;
-      } catch (error) {
-        console.warn("3D plot failed", error);
-        showStaticPlot();
+        roomDetail.hidden = replayLink.hidden = false;
       }
     }
 
@@ -679,11 +623,8 @@
     async function captureScene(action) {
       paused = true;
       controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = true;
-      replayLink.hidden = graphLink.hidden = roomDetail.hidden = true;
+      replayLink.hidden = roomDetail.hidden = diagnostics.hidden = true;
       roomDetail.removeAttribute("src");
-      throwPlot.stopPlayback?.();
-      if (throwPlot.data) Plotly.purge(throwPlot);
-      diagnostics.hidden = throwPng.hidden = throwPlot.hidden = switchPlot.hidden = true;
       ballResult.textContent = "";
       clearPair("Get ready…");
       let timer;
@@ -695,7 +636,7 @@
           if (sessionEnded) return;
         }
         if (action === "scan") {
-          stereoMessage.textContent = throwResult.textContent = "Building overview and full-resolution detail from five pairs · Keep the scene still…";
+          stereoMessage.textContent = throwResult.textContent = "Building full-resolution detail from five pairs · Keep the scene still…";
         } else {
           stereoMessage.textContent = throwResult.textContent = "Throw now!";
           timer = setTimeout(() => {
@@ -709,7 +650,7 @@
           roomDetail.hidden = false;
           roomDetail.src = "detail.html";
         } else {
-          await displayThrow(reply);
+          displayThrow(reply);
         }
       } catch (error) {
         throwResult.textContent = error.message;

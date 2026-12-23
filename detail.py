@@ -11,6 +11,7 @@ from calibration import RectifiedPreview
 from cameras import HEIGHT, WIDTH
 from room import (
     boundary,
+    complete_room,
     connected_points,
     furniture_fill,
     local_surface,
@@ -507,6 +508,19 @@ def estimate_surfaces(xyz, pixels, photo, calibration, planes):
     return refine_edges(xyz, pixels, photo, calibration, estimates)
 
 
+def floor_gaps(mask, cell):
+    """Bridge floor strips up to half a metre wide, bounded on opposite sides."""
+    radius = round(0.25 / cell)
+    # Require neighbouring floor samples so an isolated match cannot anchor a strip.
+    supported = mask & (cv2.boxFilter(mask, -1, (5, 5), normalize=False,
+                                     borderType=cv2.BORDER_CONSTANT) >= 4)
+    padded = np.pad(supported, radius)
+    closed = np.zeros_like(padded)
+    for size in ((1, 2 * radius + 1), (2 * radius + 1, 1)):
+        closed |= cv2.morphologyEx(padded, cv2.MORPH_CLOSE, np.ones(size, np.uint8))
+    return closed[radius:-radius, radius:-radius] > 0
+
+
 def bridge_surfaces(xyz, rgb, estimates, planes, photo, calibration):
     """Close small holes in physical space, including panels seen nearly edge-on."""
     points = np.vstack((estimates[0], xyz))
@@ -514,9 +528,16 @@ def bridge_surfaces(xyz, rgb, estimates, planes, photo, calibration):
     q = calibration.disparity_to_3d
     for centre, normal, basis in planes:
         side = abs(normal[0]) > 0.96
+        floor = normal[1] > 0.96
+        if floor:
+            # Align the grid with camera width and depth, independent of which
+            # part of the floor has enough texture to dominate the plane fit.
+            across = np.cross(normal, [0, 0, 1])
+            across /= np.linalg.norm(across)
+            basis = np.stack((across, np.cross(across, normal)))
         cell = 0.005 if side else 0.008
         offsets = (points - centre) @ normal
-        near = abs(offsets) < (0.016 if normal[1] > 0.96 else 0.045)
+        near = abs(offsets) < (0.016 if floor else 0.045)
         if near.sum() < 300:
             continue
         coords = np.rint((points[near] - centre) @ basis.T / cell).astype(int)
@@ -534,11 +555,13 @@ def bridge_surfaces(xyz, rgb, estimates, planes, photo, calibration):
         closed = closed[radius:-radius, radius:-radius]
         distance, relief = local_surface(mask.shape, u, v, offsets[near], colours[near])
         gaps = (closed > 0) & (distance > 0) & (distance * cell <= 0.075)
+        if floor:
+            gaps |= floor_gaps(mask, cell) & (mask == 0)
         y, x = np.nonzero(gaps)
         patch = centre + ((np.column_stack((x, y)) + origin) * cell) @ basis
         height = relief[y, x, :1]
-        if side:
-            # Avoid dragging a projecting trim edge across a recessed panel.
+        if side or floor:
+            # Fade local relief into the fitted surface across wider gaps.
             height = height * np.maximum(0, 1 - distance[y, x, None] * cell / 0.04)
         patch += height * normal
         rect = patch @ calibration.rectification_0.T
@@ -552,7 +575,19 @@ def bridge_surfaces(xyz, rgb, estimates, planes, photo, calibration):
         # projected pixel can belong to a different object, so use the rim.
         tint = np.rint(relief[y, x, 1:][keep]).astype(np.uint8)
         observed = photo[uv[:, 1], uv[:, 0], ::-1]
-        similar = abs(observed.astype(int) - tint).mean(axis=1) < 35
+        difference = abs(observed.astype(int) - tint).mean(axis=1)
+        similar = difference < 35
+        if floor:
+            # Preserve floorboard grain across shadows, but avoid painting a
+            # foreground object onto the floor underneath it.
+            front = points[offsets < -0.03] @ calibration.rectification_0.T
+            front = front[front[:, 2] > 0]
+            image = np.rint(front[:, :2] * q[2, 3] / front[:, 2:] - q[:2, 3]).astype(int)
+            image = image[((image >= 0) & (image < photo.shape[1::-1])).all(axis=1)]
+            blocked = np.zeros(photo.shape[:2], np.uint8)
+            blocked[image[:, 1], image[:, 0]] = 1
+            blocked = cv2.dilate(blocked, np.ones((9, 9), np.uint8))
+            similar = (difference < 75) & (blocked[uv[:, 1], uv[:, 0]] == 0)
         tint[similar] = observed[similar]
         yield patch, tint, uv
 
@@ -651,9 +686,10 @@ def save_detail(
     extra, colours, locations = estimates
     xyz = np.vstack((xyz, extra))
     rgb = np.vstack((rgb, colours))
-    pixels = np.vstack((pixels, locations))
+    pixels = np.vstack((pixels, locations)) if pixels is not None else np.empty((0, 2))
     q = calibration.disparity_to_3d
     projection = dict(
+        hasPhotos=photo is not None,
         rotation=calibration.rectification_0.ravel().tolist(),
         focal=float(q[2, 3]), cx=float(-q[0, 3]), cy=float(-q[1, 3]),
         baseline=float(1 / q[3, 2]), shift=shift,
@@ -661,8 +697,8 @@ def save_detail(
     )
     template = template.replace("__PROJECTION__", json.dumps(projection))
     for token, array in [
-        ("PHOTO", photo),
-        ("RIGHT", right),
+        ("PHOTO", photo if photo is not None else b""),
+        ("RIGHT", right if right is not None else b""),
         ("XYZ", xyz.astype("<f4")),
         ("RGB", rgb.astype("u1")),
         ("UV", pixels.astype("<u2")),
@@ -672,6 +708,19 @@ def save_detail(
     template = template.replace("__SIZE__", str(list(size))).replace("__LABEL__", label)
     name = "detail.html" if trajectory is None else "replay.html"
     (folder / name).write_text(template)
+
+
+def save_compact_view(folder, room, rows=None):
+    """Reuse the room viewer for compact clouds and throws without reference photos."""
+    empty = np.empty((0, 3)), np.empty((0, 3), np.uint8)
+    (xyz, rgb), extra = complete_room(room) if room is not None else (empty, None)
+    label = f"{len(xyz):,} compact room points" if len(xyz) else "Trajectory only"
+    save_detail(
+        folder, xyz, rgb, None, None, label,
+        RectifiedPreview(folder / "calibration.json", size=(WIDTH, HEIGHT)),
+        estimates=(*(extra or empty), None), right=None, shift=0, inferred=0,
+        trajectory=None if rows is None else [row[1:5] for row in rows],
+    )
 
 
 def reference_photos(rectified):

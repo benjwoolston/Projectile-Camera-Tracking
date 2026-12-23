@@ -128,7 +128,7 @@ class ThrowTest(unittest.TestCase):
         ):
             folder = throw.record(snapshots, send, model, 100, 50)
             result = throw.track(folder)
-            self.assertFalse(result["replay"])
+            self.assertTrue(result["replay"])
             diagnostics = result["diagnostics"]
             self.assertIn("7/500 frames", diagnostics["Camera 0"])
             self.assertIn("1 over 50 µs", diagnostics["Pairing"])
@@ -136,7 +136,7 @@ class ThrowTest(unittest.TestCase):
             self.assertIn("4 of 5 pairs", diagnostics["3D readings"])
             self.assertIn("Max 50.0 µs", diagnostics["Accepted skew"])
             summary = result["summary"]
-            self.assertIsNone(result["plot"]["data"][0]["x"][2])
+            self.assertNotIn("plot", result)
             self.assertIn("4 3D points", summary)
             self.assertIn("1.0 pairs/s", summary)
             with (folder / "track.csv").open() as file:
@@ -159,18 +159,22 @@ class ThrowTest(unittest.TestCase):
             self.assertAlmostEqual(float(rows[0]["z_m"]), 2, delta=0.02)
             self.assertAlmostEqual(float(rows[7]["x_m"]), 0.14, delta=0.003)
             self.assertAlmostEqual(float(rows[7]["time_s"]), 0.07)
-            self.assertTrue((folder / "path.png").is_file())
-            html = (folder / "path.html").read_text()
-            self.assertIn('"dragmode":"orbit"', html)
-            self.assertIn('"connectgaps":false', html)
+            self.assertFalse((folder / "path.png").exists())
+            self.assertFalse((folder / "path.html").exists())
+            html = (folder / "replay.html").read_text()
+            self.assertIn('id="scrub"', html)
+            self.assertIn('"hasPhotos": false', html)
+            track = json.loads(html.split("const trajectory = ")[1].split(";")[0])
+            self.assertEqual([i for i, row in enumerate(track) if row[1] is not None], [0, 1, 6, 7])
+            self.assertAlmostEqual(track[-1][0], 0.07)
             self.assertNotIn("<script src=", html)
             self.assertEqual(throw.track(folder), result)
             with patch.object(throw, "find_ball", side_effect=ValueError):
                 empty = throw.track(folder)
-            self.assertIsNone(empty["plot"])
+            self.assertFalse(empty["replay"])
             self.assertIn("No reliable 3D detections", empty["summary"])
 
-    def test_room_depth_and_slider(self):
+    def test_room_depth(self):
         """A textured wall 80 pixels apart at f=800 px and baseline 0.2 m is 2 m away."""
         left = np.random.default_rng(1).integers(0, 256, (432, 768, 3), dtype=np.uint8)
         views = np.stack([left, np.roll(left, -80, axis=1)])
@@ -183,26 +187,6 @@ class ThrowTest(unittest.TestCase):
         with patch("room.background", return_value=views):
             xyz, rgb = throw.scan_room(None, [], calibration)
         self.assertAlmostEqual(float(np.median(xyz[:, 2])), 2, delta=0.01)
-        rows = [
-            ["id", 0, 0, 0.2, 2],
-            ["id", 0.01, None, None, None],
-            ["id", 0.02, 0.1, 0.3, 2],
-        ]
-        with tempfile.TemporaryDirectory() as folder:
-            plot = throw.interactive_path(Path(folder), rows, (xyz[:10], rgb[:10]))
-        self.assertEqual(
-            [t["name"] for t in plot["data"]], ["Trajectory", "Room", "Ball"]
-        )
-        self.assertEqual(plot["layout"]["scene"]["aspectmode"], "data")
-        steps = plot["layout"]["sliders"][0]["steps"]
-        self.assertEqual(len(steps), 2)
-        self.assertEqual(steps[1]["value"], "0.02")
-        self.assertEqual(
-            plot["layout"]["updatemenus"][-1]["buttons"][0]["label"], "▶ Play"
-        )
-        self.assertEqual(
-            steps[-1]["args"], [{"x": [[0.1]], "y": [[2]], "z": [[-0.3]]}, [2]]
-        )
 
     def test_compact_room_preserves_gaps_and_colours(self):
         """Cover each occupied tile once and preserve wide gaps and camera colour."""
@@ -439,11 +423,7 @@ class ThrowTest(unittest.TestCase):
             path = Path(root) / "calibration.json"
             path.write_text(json.dumps(report))
             calibration = throw.RectifiedPreview(path)
-            import plotly.graph_objects as go
-
-            overview = go.Figure()
-            with patch.object(go, "Figure", return_value=overview):
-                folder, result = throw.create_scan(calibration, capture)
+            folder, result = throw.create_scan(calibration, capture)
             self.assertEqual(capture.call_count, 5)
             self.assertTrue(result["detail"])
             viewer = (folder / "detail.html").read_text()
@@ -452,8 +432,8 @@ class ThrowTest(unittest.TestCase):
             for removed in ('id="walk"', 'id="eye"', 'data-angle=', 'data-step='):
                 self.assertNotIn(removed, viewer)
             self.assertNotIn("plot", result)
-            self.assertTrue((folder / "path.html").is_file())
-            self.assertFalse(overview.layout.updatemenus)
+            self.assertFalse((folder / "path.html").exists())
+            self.assertFalse((folder / "path.png").exists())
             for token in ("RGB", "XYZ", "UV", "PHOTO", "RIGHT", "PROJECTION", "MEASURED", "SIZE"):
                 self.assertNotIn(f"__{token}__", viewer)
             self.assertIn("detail points", result["summary"])
@@ -464,8 +444,6 @@ class ThrowTest(unittest.TestCase):
                 self.assertEqual(int(detailed["row_shift_px"]), 0)
                 self.assertEqual(int(detailed["inferred_count"]), 0)
                 self.assertIn("estimated_xyz", detailed)
-            self.assertEqual(overview.data[0].name, "Room")
-            self.assertEqual([trace.type for trace in overview.data], ["scatter3d"])
             scan = room.saved_scan(throw.RectifiedPreview(path))
             self.assertEqual(scan, folder / "room.npz")
             xyz, _ = room.load_room(scan)
@@ -505,9 +483,13 @@ class ThrowTest(unittest.TestCase):
             for prefix in ("const xyz =", "const rgb =", "const uv =", "photo.src =", "right.src ="):
                 self.assertTrue(payload(full, prefix) == payload(viewer, prefix), prefix)
             self.assertFalse((folder / "replay.html").exists())
-            self.assertEqual(
-                replay["plot"]["data"][1]["x"], list(overview.data[0].x)
-            )
+            self.assertNotIn("plot", replay)
+            self.assertFalse((recording / "path.html").exists())
+            self.assertFalse((recording / "path.png").exists())
+            throw.save_compact_view(recording, room.load_room(scan))
+            compact = (recording / "detail.html").read_text()
+            self.assertIn("compact room points", compact)
+            self.assertIn('"hasPhotos": false', compact)
 
     def test_missing_timestamp(self):
         """A frame without sensor time can never be paired."""
