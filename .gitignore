@@ -10,3 +10,7 @@ __pycache__/
 
 # Previous local recording batches
 /archive/
+
+# Local GitHub Pages exporter and template
+/build_demo.py
+/demo.html

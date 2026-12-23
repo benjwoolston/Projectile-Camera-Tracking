@@ -4,6 +4,12 @@ I built a stereo camera system to measure the flight of an orange ping-pong ball
 
 [Try the interactive 3D demo](https://benjwoolston.github.io/Projectile-Camera-Tracking/) · Replay five throws and switch between both camera views.
 
+## How I keep the demo videos small
+
+For each five-second throw, I capture 500 JPEG images per camera at 100 frames per second. I keep the original images and their sensor timestamps on my Mac so I can repeat the 3D tracking.
+
+For the demo, I use FFmpeg to encode each camera’s JPEG sequence as an H.264 video in an MP4 file. Most of the room stays still, so the encoder can reuse details from nearby frames. Across the five tests, **5,000 JPEGs totalling 949 MB became 10 videos totalling 10.2 MB**. That saves about 99% of the space for camera footage while keeping all 500 frames per video at 1536 × 864.
+
 ## Starting the viewer on my Mac
 
 I run `.venv/bin/python main.py` from the project folder and choose **1** to connect to the Raspberry Pi or **2** to view previous recordings. I can skip the menu with `--live` or `--offline`.
@@ -11,6 +17,12 @@ I run `.venv/bin/python main.py` from the project folder and choose **1** to con
 Option 2 refreshes **Saved throws** from the current recordings in `throws/`. Archived recordings are excluded. This works with the Pi switched off. I can also double-click `throws/index.html` to reopen the last list. I select a date and switch between **3D replay**, **Camera 0** and **Camera 1**. When there are no measured positions I can still watch the original footage.
 
 I keep replays generated from older CSV files in `throws/offline/`.
+
+## Building the GitHub Pages demo
+
+I run `.venv/bin/python build_demo.py` on the Mac with FFmpeg and its libx264 encoder available. I can add `--ffmpeg /path/to/ffmpeg` to select the executable. The exporter uses only the five recording IDs in [build_demo.py](build_demo.py). It keeps the original JPEGs and writes two MP4s per throw at the recorded frame rate.
+
+I preview `throws/pages/index.html` locally. For GitHub Pages the deployable files are the contents of `throws/saved-throws-pages.zip`, with `index.html` at the site root. The videos and interactive replays show the inside of the room, so I review them before publishing. The exports stay in the ignored `throws/` directory.
 
 ## Project timeline
 
