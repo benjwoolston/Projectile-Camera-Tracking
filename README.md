@@ -2,6 +2,8 @@
 
 I built a stereo camera system to measure the flight of an orange ping-pong ball. I can record a five-second throw, rotate the resulting 3D path and replay the ball’s movement against a scan of the room.
 
+[Try the interactive 3D demo](https://benjwoolston.github.io/Projectile-Camera-Tracking/) · Replay five throws and switch between both camera views.
+
 ## Starting the viewer on my Mac
 
 I run `.venv/bin/python main.py` from the project folder and choose **1** to connect to the Raspberry Pi or **2** to view previous recordings. I can skip the menu with `--live` or `--offline`.
