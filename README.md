@@ -33,7 +33,7 @@ Camera 1 ─┘                                      └─ Camera 1 view
 | [main.py](main.py) and [index.html](index.html) | Control the cameras, pair frames and display timing statistics |
 | [calibration.py](calibration.py) | Calculate lens geometry and align the two views |
 | [ball.py](ball.py) | Find the ball’s centre in both images and triangulate its position |
-| [room.py](room.py) | Build a coloured point cloud and estimate missing surfaces |
+| [room.py](room.py) and [detail.py](detail.py) | Reconstruct the visible room and compare the point cloud with both camera views |
 | [throw.py](throw.py) and [playback.js](playback.js) | Save the track, plot it in 3D and replay it at the recorded times |
 
 ## How I capture a stereo pair
@@ -44,7 +44,7 @@ I check that both cameras can see the entire flight path before recording. If th
 
 ### The Pi streams both views
 
-I mounted two Camera Module 3 Standard cameras upside down, roughly 20 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 100 fps** per camera. This leaves room for the client to shorten frames while adjusting its timing, as described in [Raspberry Pi’s software sync guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#software-camera-synchronisation). Both modes default to 100 fps. At 120 fps there is less room for sync corrections.
+I mounted two Camera Module 3 Standard cameras upside down, roughly 40 cm apart. Picamera2 rotates both views 180° and requests **1536 × 864 at 100 fps** per camera. This leaves room for the client to shorten frames while adjusting its timing, as described in [Raspberry Pi’s software sync guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#software-camera-synchronisation). Both modes default to 100 fps. At 120 fps there is less room for sync corrections.
 
 Camera 1 starts first as the client. Camera 0 then starts as the timing server. The Pi waits up to 12 seconds for both cameras to report `SyncReady` before streaming. This confirms startup readiness.
 
@@ -68,7 +68,7 @@ The viewer has shared exposure and gain controls. In automatic mode, each camera
 
 ### How I match frames by capture time
 
-The Mac compares sensor timestamps from the Pi. Each preview frame can be used once. A pair is accepted when its absolute timestamp difference is within the live threshold of **25–200 µs** (default 50 µs). The red section marks 25–50 µs. At 8 m/s the ball travels 0.4 mm in 50 µs. The sensors also expose different rows at slightly different times. Even with closely matched timestamps, a moving ball can appear at different instants in the two views.
+The Mac compares sensor timestamps from the Pi. Each preview frame can be used once. A pair is accepted when its absolute timestamp difference is within the live threshold of **25–200 µs** (default 75 µs). The red section marks 25–50 µs. At 8 m/s the ball travels 0.6 mm in 75 µs. The sensors also expose different rows at slightly different times. Even with closely matched timestamps, a moving ball can appear at different instants in the two views.
 
 The website reports accepted pairs per second and the latest, median and maximum absolute timestamp difference for accepted pairs over the last second. The two live panels still update independently. The Mac keeps the latest matched preview pair separately.
 
@@ -94,7 +94,7 @@ Each new session creates a separate folder under `calibration_data/` on the Mac.
 
 **Calculate calibration** and the offline version of [calibration.py](calibration.py) use the same OpenCV calculation. The saved corners and board measurements are enough to repeat it with the Pi switched off. Every pair in the selected session counts, including any beyond the target of 20.
 
-OpenCV fits both lenses and the relative camera positions together. The model assumes square pixels and estimates one radial distortion coefficient per lens. The measured square width sets the scale in metres. The approximate 20 cm spacing serves only as a comparison.
+OpenCV fits both lenses and the relative camera positions together. The model assumes square pixels and estimates one radial distortion coefficient per lens. The measured square width sets the scale in metres. The approximate 40 cm spacing serves only as a comparison.
 
 The session’s `calibration.json` stores both camera matrices, distortion coefficients, rotation and translation from camera 0 to camera 1, and the distance between the lens centres. Camera 0 is the origin, with x pointing right, y down and z forward. The calibration belongs to that mounting arrangement, focus and image size.
 
@@ -122,9 +122,9 @@ X points right, Y down and Z forward. The optional known depth is measured along
 
 ## How I record and replay a throw
 
-**Record throw** in the rectified view starts a three-second countdown. At **Throw now!** the Pi pauses the preview and buffers five seconds of 1536 × 864 JPEGs at quality 90 in memory. It then sends both sequences to the Mac over SSH. Short exposures help keep the ball round enough to detect. At 8 m/s the ball moves 4 mm during a 500 µs exposure.
+**Record throw** in the rectified view starts a three-second countdown. At **Throw now!** the Pi pauses the preview and buffers five seconds of 1536 × 864 JPEGs at quality 90 in memory. Two JPEG workers per camera compress frames while capture continues. I limit each queue to eight frames to keep memory use predictable. The Pi then sends both sequences in capture order to the Mac over SSH. Short exposures help keep the ball round enough to detect. At 8 m/s the ball moves 4 mm during a 500 µs exposure.
 
-The Mac saves the images, frame metadata and a copy of the calibration in `throws/<throw_id>/`. Git ignores these folders. [throw.py](throw.py) pairs the original images by sensor timestamp using the selected threshold, finds the ball in each image and triangulates its centre. The viewer reports the number of matched pairs per second of recording and how many yielded a 3D position.
+The Mac saves the images, frame metadata and a copy of the calibration in `throws/<throw_id>/`. Git ignores these folders. [throw.py](throw.py) pairs the original images by sensor timestamp using the selected threshold, finds the ball in each image and triangulates its centre. After each throw I compare each camera’s saved frame count with its target, then check how many pairs passed the timing limit and produced valid 3D positions. Rates cover the entire five-second recording, including time before release and after landing. The diagnostics also show median exposure and the median and maximum absolute timestamp difference of accepted pairs.
 
 `track.csv` covers the whole recording, including any time the ball is held still. Each pair uses the midpoint of its sensor timestamps. The file includes elapsed seconds, XYZ in metres relative to camera 0, signed skew in microseconds and a quality flag. Missing frames, timing failures and unreliable detections leave gaps. The interactive graph in the viewer and `path.html` supports dragging to rotate, scrolling to zoom and hovering over a point to see its time and position. The toolbar allows panning and resetting the view. The HTML works offline and `path.png` keeps a static copy. Both plots use colour for time and put −Y on the vertical axis so the ball rises on screen as it rises in the room.
 
@@ -134,26 +134,36 @@ I use **▶ Play** beside the measured-time slider to replay the throw once from
 
 I scan the empty scene before recording so I can see how the path relates to the floor, walls and furniture.
 
-**Scan room** in the rectified view gives a three-second countdown, then captures five synchronised, uncompressed 1536 × 864 pairs. The room should be still and clear of people and the ball. [room.py](room.py) compares each pair in both directions. At least three pairs must agree within one pixel of the median horizontal offset. The calibration converts those offsets into metres relative to camera 0.
+**Scan room** in the rectified view gives a three-second countdown, then captures five synchronised, uncompressed 1536 × 864 pairs. The room should be still and clear of people and the ball. [room.py](room.py) compares each pair in both directions. At least three pairs must agree within one pixel of the median horizontal offset. I average the depths of the agreeing pairs, excluding missing and inconsistent matches. Each scan uses only its own five pairs.
 
-For the room only, the Mac reduces each image to 768 × 432 and retries gaps at 384 × 216 and 192 × 108. The ball still uses the original full-resolution images.
+I use the calibrated lens spacing and focal length to search down to a target depth of 75 cm. [detail.py](detail.py) checks both original and contrast-enhanced images and retries empty regions at half resolution. I discard conflicting matches and isolated clusters. The ball tracker still uses the original full-resolution calibration.
 
-The Mac filters small disconnected clusters and extreme depths. It fills gaps up to 24 pixels wide when the two sides are within 10 cm of each other in depth. These estimates come from the original neighbours, so a filled area cannot grow into a larger hole. The viewer reports stereo coverage and filled coverage separately, before the graph is simplified.
+Before matching the room, I check whether distinctive features consistently land on different rows in the two rectified views. If at least 40 mutual matches spread across the image agree on a small vertical shift, I can compensate by sampling camera 1 on the shifted rows. This leaves horizontal disparities and the saved calibration unchanged. A correction warning means I need to check the rig and calibration before relying on ball positions.
 
-Each occupied 2 × 2 tile contributes one coloured point to the graph. A stereo match takes priority over a filled point. This keeps the graph responsive while retaining sparsely covered areas. Small objects or distant features can be lost during filtering.
+### Inspecting the scan
+
+I open **Inspect detail** or the saved `detail.html`. I drag to rotate the room, Shift-drag to pan and scroll to zoom.
+
+Under **Inspect**, I select either camera and move the slider between the projected cloud and its rectified photo. I can drag a box on the camera 0 thumbnail to isolate furniture and select two stereo points to measure their separation. I compare both photos because a point at the wrong depth can still look correct from the first camera. Checking real dimensions with a tape measure remains essential.
+
+I keep estimates separate from stereo points. I fit walls and floors, preserve shallow door relief and check visible fill against camera 1. On sloping surfaces I use the fitted plane to avoid spreading a nearby depth horizontally across the floor. I bridge small gaps on the fitted surface within 75 mm of support. I use a 5 mm sampling grid on side walls to retain door detail at steep angles and 8 mm on other planes. I reduce the effect of projecting trim with distance from its measurements.
+
+Where a broad rectangular face has a measured side, I use the side to estimate its depth and the front edges to infer a top, underside, sides and back. The colour comes from the visible rim. **Include inferred furniture faces** hides or shows that assumption. **Show estimated surfaces** switches all fill off or on. Neither type of estimate can be selected for measurement. A single viewpoint can miss thin objects, reflective surfaces and anything outside the overlap.
+
+### Keeping the same geometry for playback
+
+I save the five original BGR pairs in `pairs.npy` and the full point cloud in `detail.npz`. The arrays for direct matches and estimates are separate. The last `inferred_count` estimates describe hidden furniture faces. The compact `room.npz` keeps one point per occupied 4 × 4 full-resolution tile, preferring stereo. I sample hidden faces separately in 16 mm cubes because they share image pixels with the front. I report stereo and estimated tile coverage separately. Grid spacing controls display density. It cannot establish accuracy.
 
 The latest successful scan for the same calibration is reused after restart. Scans live in `calibration_data/<session>/scans/` with an interactive graph, PNG, calibration and point cloud. Each throw gets a copy of its scan. Moving the rig or rearranging the room calls for a new scan. Changing the cameras’ relative positions or focus also requires recalibration.
 
 Without a saved scan, the Mac uses up to seven pairs from the recording to estimate the background. The graph uses the front scan to estimate the floor and walls where enough points agree on a plane. It filters detached clusters and allows connected recesses up to 30 cm behind the fitted back wall. The original scan stays unchanged.
 
-### What I can infer from a front view
+I fit the floor away from the back wall when there is enough support, assuming the two meet near a right angle. If a stereo match falls below that floor, I can use its viewing direction and colour to estimate a floor point within 45 cm of observed support. These estimates appear under **Estimated fill**.
 
-I use the same geometry for the front, side and overhead views. Rotating the graph makes gaps easier to see, especially behind furniture. I keep **Estimated fill** on a separate layer so I can inspect what the reconstruction added.
+### Comparing repeated scans
 
-- **Walls and floor.** I keep estimates inside the scanned outline and within 45 cm of nearby samples. I reject additions that would obscure a deeper observation from camera 0.
-- **Furniture.** I look for a broad face in front of the back wall and points extending behind its edges. I use those side samples to estimate local depth and colour, leaving gaps more than 12 cm from support. This keeps a cabinet’s side from extending all the way to the wall without evidence.
-- **Surface detail.** I smooth neighbouring samples only when their depth offsets differ by at most 25 mm and their colours are similar. This helps preserve edges between contrasting materials.
+I use [combine_scans.py](combine_scans.py) to compare five compact scans from a fixed rig and an unchanged scene. I match points by their original 2 × 2 image tiles. Other scans fill missing tiles. I give more weight to readings closer to the median depth and reject outliers. If the readings disagree, nearby depths help select a consistent surface. I leave a gap when none fits. I fit walls and floors only after combining the points for each graph. I save the results after one, two, three and five scans in a separate experiment folder. The live viewer keeps using individual scans.
 
-I can hide the right wall and its fill together to inspect the room from the side. A single stereo viewpoint can’t recover hidden surfaces reliably. Plain walls, reflections and thin objects can still produce gaps or misplaced points. If there’s too little detail to reconstruct the room, I can still inspect the trajectory on its own.
+The earlier scans and the fallback from a recording use a separate surface fit for the graph. New scans carry both layers into playback so the room keeps the geometry I inspected. I can hide the right wall to see the path from the side.
 
 I keep scans, recordings and graphs out of Git because they can reveal the inside of the room.

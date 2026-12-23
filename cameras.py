@@ -9,6 +9,8 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 # ID zero carries a preview. Positive IDs identify a still or throw request.
@@ -132,17 +134,27 @@ class ThrowRequest:
 
     def record(self, camera, camera_id, encode):
         """Buffer full-size JPEGs on the Pi, then transfer them in sensor order."""
-        packets = []
-        while time.monotonic() < self.deadline and not stop_requested.is_set():
-            request = camera.capture_request()
-            try:
-                metadata = request.get_metadata()
-                image = request.make_array("main")
-            finally:
-                request.release()
+        def compress(image, metadata):
+            """Keep each JPEG together with its own sensor timestamp."""
             jpeg = encode(image, quality=90, colorspace="BGR")
-            header = frame_header(camera_id, len(jpeg), metadata, self.capture_id)
-            packets.append(header + jpeg)
+            return frame_header(camera_id, len(jpeg), metadata, self.capture_id) + jpeg
+
+        packets = []
+        pending = deque()
+        # Limit raw images to about 32 MB per camera. Drain in capture order
+        # even when the second encoder finishes first.
+        with ThreadPoolExecutor(max_workers=2) as encoders:
+            while time.monotonic() < self.deadline and not stop_requested.is_set():
+                request = camera.capture_request()
+                try:
+                    metadata = request.get_metadata()
+                    image = request.make_array("main")
+                finally:
+                    request.release()
+                pending.append(encoders.submit(compress, image, metadata))
+                if len(pending) >= 8:
+                    packets.append(pending.popleft().result())
+            packets.extend(job.result() for job in pending)
         for packet in packets:
             send_packet(packet)
         send_packet(frame_header(camera_id, len(THROW_END), {}, self.capture_id) + THROW_END)

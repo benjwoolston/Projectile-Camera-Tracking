@@ -162,6 +162,39 @@ class BoardTest(unittest.TestCase):
         ].tobytes()
         self.assertTrue(annotated_preview(jpeg, self.board.pattern)["found"])
 
+    def test_dim_board(self):
+        """Recover a low-contrast board without altering the recorded exposure."""
+        dim = [(image // 12).tobytes() for image in (self.left, self.right)]
+        self.board.save([(data, self.pair[i][1]) for i, data in enumerate(dim)], 75)
+        folder = self.board.folder / "pair-001"
+        saved = cv2.imread(str(folder / "camera-0.png"))
+        np.testing.assert_array_equal(saved, self.left // 12)
+        record = json.loads((folder / "pair.json").read_text())
+        corners = np.array(record["cameras"][0]["corners"])
+        np.testing.assert_allclose(corners[0, 0], [569.5, 249.5], atol=0.5)
+
+    def test_preview_scale_recovery(self):
+        """Recover from full-size misses using the same capture at preview size."""
+        detect = cv2.findChessboardCornersSB
+
+        def preview_only(gray, pattern, flags):
+            if gray.shape[1] == cameras.WIDTH:
+                return False, None
+            return detect(gray, pattern, flags=flags)
+
+        with patch.object(cv2, "findChessboardCornersSB", preview_only):
+            self.board.save(self.pair, 75)
+        np.testing.assert_allclose(
+            self.board.poses[0][:, 0, 0], [[569.5, 249.5], [479.5, 249.5]], atol=0.1
+        )
+
+    def test_both_cameras_dark(self):
+        """A dark pair should not be reported as a camera 0 fault."""
+        dark = [(bytes(len(data)), settings) for data, settings in self.pair]
+        with self.assertRaisesRegex(ValueError, "Both cameras.*Auto exposure"):
+            self.board.save(dark, 75)
+        self.assertEqual(self.board.count, 0)
+
     def test_rejections(self):
         """Bad timing, a missing board and failed writes leave no partial pair."""
         with self.assertRaisesRegex(ValueError, "Skew"):

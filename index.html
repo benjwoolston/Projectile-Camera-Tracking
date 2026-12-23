@@ -97,7 +97,18 @@
     #ballResult.error { color: #ffb9b0; }
     #record { background: #9fe7d0; color: #10211d; font-weight: 600; }
     #throwPanel { padding: 14px 16px; border-bottom: 1px solid #323a3f; }
+    #diagnostics:not([hidden]) {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr));
+      gap: 12px;
+      padding: 14px 0;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
+    #diagnostics dt { color: #9fdcc5; font-weight: 600; }
+    #diagnostics dd { margin: 5px 0 0; line-height: 1.5; }
     #throwResult { overflow-wrap: anywhere; }
+    #roomDetail { width: 100%; height: clamp(550px, 80vh, 940px); border: 0; }
     #throwPlot { display: block; width: 100%; height: clamp(410px, 65vh, 760px); border: 0; margin-top: 12px; }
     #throwPng { position: static; height: auto; max-width: 900px; margin: 12px auto; }
     #throwPng[hidden], #throwPlot[hidden] { display: none; }
@@ -317,7 +328,7 @@
         <button id="stop">Stop cameras</button>
       </nav>
     </header>
-    <p>__EXPOSURE_MODE__ · <span id="sync">Waiting for feeds</span> · <span id="viewMode">Original previews · Approx. 20 cm lens spacing</span></p>
+    <p>__EXPOSURE_MODE__ · <span id="sync">Waiting for feeds</span> · <span id="viewMode">Original previews · Approx. 40 cm lens spacing</span></p>
     <fieldset id="controls">
       <legend>Both cameras</legend>
       <div>
@@ -333,7 +344,7 @@
     </fieldset>
     <section id="pairStats" hidden aria-label="Stereo preview timing">
       <label>Pairing threshold
-        <input id="threshold" type="range" min="25" max="200" step="1" value="50">
+        <input id="threshold" type="range" min="25" max="200" step="1" value="75">
         <output id="limitValue" for="threshold"></output>
       </label>
       <strong id="pairRate"></strong><span id="pairSkew"></span>
@@ -364,11 +375,14 @@
       <section id="throwPanel">
         <div class="row">
           <button id="scan" type="button" disabled>Scan room</button>
+          <a id="detailLink" href="detail.html" target="_blank" rel="noopener" style="color:#99dfca" hidden>Inspect detail ↗</a>
           <span id="scanStatus">Keep the room empty and the cameras still.</span>
           <button id="record" type="button" disabled>Record throw · __THROW_SECONDS__ s</button>
           <output id="throwResult" role="status">3 s countdown · Full resolution · Saved on this Mac · Try 500–1000 µs exposure in bright light</output>
           <button id="switchPlot" type="button" hidden>Show PNG</button>
         </div>
+        <dl id="diagnostics" aria-label="Recording diagnostics" hidden></dl>
+        <iframe id="roomDetail" title="Detailed room reconstruction" hidden></iframe>
         <img id="throwPng" hidden alt="Saved ball trajectory">
         <div id="throwPlot" hidden aria-label="Interactive 3D ball path"></div>
       </section>
@@ -527,7 +541,9 @@
     const scan = document.getElementById("scan");
     const scanStatus = document.getElementById("scanStatus");
     const record = document.getElementById("record");
+    const diagnostics = document.getElementById("diagnostics");
     const throwResult = document.getElementById("throwResult");
+    const roomDetail = document.getElementById("roomDetail");
     const throwPlot = document.getElementById("throwPlot");
     const throwPng = document.getElementById("throwPng");
     const switchPlot = document.getElementById("switchPlot");
@@ -569,10 +585,11 @@
         canvas.getContext("2d").drawImage(image, 0, 0);
         image.close();
         stereoSession = info.session;
+        document.getElementById("detailLink").hidden = !info.detail;
         if (!info.scan) {
           scanStatus.textContent = "Scan the empty room first or estimate it during the throw.";
         } else if (info.scan.endsWith("-compact")) {
-          scanStatus.textContent = "Compact scan " + info.scan.slice(0, 15) + " · Rescan if the room changes.";
+          scanStatus.textContent = "Room scan " + info.scan.slice(0, 15) + " · Rescan if the room changes.";
         } else {
           scanStatus.textContent = "Earlier scan loaded · Rescan for a lighter graph.";
         }
@@ -609,6 +626,17 @@
     /** Draw the new trajectory in the page using the local Plotly library. */
     async function displayThrow(reply) {
       throwResult.textContent = reply.summary;
+      diagnostics.replaceChildren();
+      for (const [label, value] of Object.entries(reply.diagnostics || {})) {
+        const item = document.createElement("div");
+        const title = document.createElement("dt");
+        const detail = document.createElement("dd");
+        title.textContent = label;
+        detail.textContent = value;
+        item.append(title, detail);
+        diagnostics.append(item);
+      }
+      diagnostics.hidden = !reply.diagnostics;
       throwPng.src = "data:image/png;base64," + reply.png;
       throwPng.hidden = false;
       if (!reply.plot) return;
@@ -634,9 +662,11 @@
     async function captureScene(action) {
       paused = true;
       controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = true;
+      roomDetail.hidden = true;
+      roomDetail.removeAttribute("src");
       throwPlot.stopPlayback?.();
       if (throwPlot.data) Plotly.purge(throwPlot);
-      throwPng.hidden = throwPlot.hidden = switchPlot.hidden = true;
+      diagnostics.hidden = throwPng.hidden = throwPlot.hidden = switchPlot.hidden = true;
       ballResult.textContent = "";
       clearPair("Get ready…");
       let timer;
@@ -648,7 +678,7 @@
           if (sessionEnded) return;
         }
         if (action === "scan") {
-          stereoMessage.textContent = throwResult.textContent = "Scanning five pairs at three resolutions · Keep the scene still…";
+          stereoMessage.textContent = throwResult.textContent = "Building overview and full-resolution detail from five pairs · Keep the scene still…";
         } else {
           stereoMessage.textContent = throwResult.textContent = "Throw now!";
           timer = setTimeout(() => {
@@ -657,7 +687,13 @@
         }
         const reply = await boardRequest(action, stereoSession);
         if (sessionEnded) return;
-        await displayThrow(reply);
+        if (reply.detail) {
+          throwResult.textContent = reply.summary;
+          roomDetail.hidden = false;
+          roomDetail.src = "detail.html";
+        } else {
+          await displayThrow(reply);
+        }
       } catch (error) {
         throwResult.textContent = error.message;
       } finally {
@@ -732,7 +768,7 @@
       rectify.setAttribute("aria-pressed", String(enabled));
       rectify.textContent = enabled ? "Original views" : "Rectified view";
       document.getElementById("viewMode").textContent = enabled
-        ? "Rectified pair · Display up to 30 fps" : "Original previews · Approx. 20 cm lens spacing";
+        ? "Rectified pair · Display up to 30 fps" : "Original previews · Approx. 40 cm lens spacing";
       document.getElementById("zoomHint").hidden = enabled;
       cards.forEach((card, index) => {
         const image = card.querySelector("img");

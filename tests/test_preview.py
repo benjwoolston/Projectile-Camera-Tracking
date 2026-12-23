@@ -245,17 +245,17 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual([feed.latest_image for feed in feeds], images)
 
     def test_pair_limit(self):
-        """Match either arrival order, including 50 µs but excluding 50 µs plus 1 ns."""
+        """Match either arrival order, including 75 µs but excluding 75 µs plus 1 ns."""
         pairs = main.StereoPairs()
-        for index, delta in enumerate([50000, -25000, 50001]):
+        for index, delta in enumerate([75000, -25000, 75001]):
             timestamp = 10000000 * (index + 1)
             pairs.add(1, timestamp + delta, b"right", 0.1)
             pairs.add(0, timestamp, b"left", 0.2)
         stats = pairs.status(0.3)
         self.assertEqual(stats["rate"], 2)
         self.assertEqual(stats["latest"], 25)
-        self.assertEqual(stats["median"], 37.5)
-        self.assertEqual(stats["maximum"], 50)
+        self.assertEqual(stats["median"], 50)
+        self.assertEqual(stats["maximum"], 75)
         self.assertEqual(stats["rejected"], 1)
         self.assertAlmostEqual(stats["percent"], 200 / 3)
         self.assertEqual(pairs.latest[0][0], 20000000)

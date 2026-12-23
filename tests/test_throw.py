@@ -16,6 +16,7 @@ try:
     import cv2
     import numpy as np
 
+    import combine_scans
     import room
     import throw
 except ImportError:
@@ -25,6 +26,38 @@ except ImportError:
 @unittest.skipUnless(throw, "Install the Mac requirements")
 class ThrowTest(unittest.TestCase):
     """Use a known 20 cm rig and a synthetic moving ball."""
+
+    def test_parallel_encoding_preserves_order(self):
+        """Delay the first JPEG until the second worker has processed its frame."""
+        second = threading.Event()
+        requests = [Mock() for _ in range(12)]
+        for index, request in enumerate(requests):
+            request.get_metadata.return_value = {"SensorTimestamp": index + 1}
+            request.make_array.return_value = index
+        camera = Mock()
+        camera.capture_request.side_effect = requests
+
+        def encode(index, **options):
+            """Force overlapping compression without assuming a particular CPU speed."""
+            if index == 0:
+                self.assertTrue(second.wait(2))
+            elif index == 1:
+                second.set()
+            return bytes([index])
+
+        packets = []
+        with (
+            patch.object(cameras.time, "monotonic", side_effect=[0] * 13 + [5]),
+            patch.object(cameras, "send_packet", side_effect=packets.append),
+        ):
+            cameras.ThrowRequest(42).record(camera, 0, encode)
+        self.assertEqual(len(packets), 13)
+        for index, packet in enumerate(packets[:-1]):
+            header = cameras.FRAME_HEADER.unpack_from(packet)
+            self.assertEqual(
+                (header[2], header[-1], packet[-1]), (index + 1, 42, index)
+            )
+        self.assertTrue(packets[-1].endswith(cameras.THROW_END))
 
     def test_capture_and_track(self):
         """Exercise the Pi buffer, SSH parser, disk files, CSV gaps and repeat analysis."""
@@ -95,6 +128,12 @@ class ThrowTest(unittest.TestCase):
         ):
             folder = throw.record(snapshots, send, model, 100, 50)
             result = throw.track(folder)
+            diagnostics = result["diagnostics"]
+            self.assertIn("7/500 frames", diagnostics["Camera 0"])
+            self.assertIn("1 over 50 µs", diagnostics["Pairing"])
+            self.assertIn("1 unmatched", diagnostics["Pairing"])
+            self.assertIn("4 of 5 pairs", diagnostics["3D readings"])
+            self.assertIn("Max 50.0 µs", diagnostics["Accepted skew"])
             summary = result["summary"]
             self.assertIsNone(result["plot"]["data"][0]["x"][2])
             self.assertIn("4 3D points", summary)
@@ -175,8 +214,7 @@ class ThrowTest(unittest.TestCase):
             ),
             rectification_0=np.eye(3),
         )
-        (xyz, rgb), stats = room.point_cloud(offsets, image, calibration)
-        self.assertEqual(stats, (87.5, 0))
+        xyz, rgb = room.point_cloud(offsets, image, calibration)
         self.assertEqual(len(xyz), 105000 // 4)
         self.assertFalse(np.any((xyz[:, 0] >= 0.25) & (xyz[:, 0] < 0.375)))
         self.assertTrue(np.all(rgb == [220, 50, 10]))
@@ -199,29 +237,104 @@ class ThrowTest(unittest.TestCase):
         self.assertFalse(cleaned[:, :6].any())
         self.assertFalse(filled[0, 20])
 
-    def test_unreliable_retries(self):
-        """Keep stereo points when wider attempts disagree and reject conflicts in gaps."""
-        fine = np.array([[90, 0, 0, 0]], np.float32)
-        wide = np.array([[75, 81, 0, 83]], np.float32)
-        contrast = np.array([[75, 0, 82, 94]], np.float32)
-        np.testing.assert_array_equal(
-            room.fill_gaps(fine, wide, contrast, 1), [[90, 81, 82, 0]]
+    def test_wide_camera_spacing(self):
+        """Recover a wall at 1 m with 40 cm spacing, beyond the old 256 px search."""
+        left = np.random.default_rng(7).integers(0, 256, (100, 768, 3), dtype=np.uint8)
+        right = np.roll(left, -360, axis=1)
+        calibration = Mock(
+            disparity_to_3d=np.array(
+                [[1, 0, 0, -384], [0, 1, 0, -50], [0, 0, 0, 900], [0, 0, 2.5, 0]], float
+            ),
+            rectification_0=np.eye(3),
         )
+        offsets = room.signed_offsets([left, right], calibration)
+        xyz, _ = room.point_cloud(offsets, left, calibration)
+        self.assertGreater(len(xyz), 5000)
+        self.assertAlmostEqual(np.median(xyz[:, 2]), 1, delta=0.01)
 
-    def test_multiscale_edges(self):
-        """Convert units, protect existing details and avoid crossing a depth edge."""
-        fine = np.zeros((4, 10), np.float32)
-        fine[:, 0] = 40
-        fine[:, 4] = 80
-        coarse = np.full((2, 5), 20, np.float32)
-        coarse[:, -1] = 0
-        result = room.fill_gaps(fine, coarse, coarse, scale=2)
-        np.testing.assert_array_equal(result[0], [40, 40, 40, 0, 80, 0, 40, 40, 0, 0])
+    def test_floor_estimates(self):
+        """Keep projected colours near observed floor and leave furniture untouched."""
+        x, z = np.mgrid[-0.3:0.3:20j, 1:2:20j].reshape(2, -1)
+        floor = np.column_stack((x, np.full_like(x, 0.4), z))
+        xyz = np.vstack((floor, [[0, 0.8, 3], [2, 0.8, 3], [0, 0.25, 1.5]]))
+        rgb = np.zeros_like(xyz, dtype=np.uint8)
+        rgb[-3] = [180, 120, 80]
+        axes = np.eye(3)
+        plane = (np.array([0, 0.4, 0]), axes[1], axes[[0, 2]])
+        estimates, colours = room.estimate_floor(xyz, rgb, plane)
+        np.testing.assert_allclose(estimates, [[0, 0.4, 1.5]])
+        np.testing.assert_array_equal(colours, [[180, 120, 80]])
+
+    def test_scan_gap_filling(self):
+        """Fill an empty tile and reject a conflicting pair without local support."""
+        cal = Mock(
+            report={"session": "same"},
+            rectification_0=np.eye(3),
+            disparity_to_3d=np.diag([1, 1, 1, 1]).astype(float),
+        )
+        cal.disparity_to_3d[2, 3] = 100
+        with tempfile.TemporaryDirectory() as root:
+            first, second = [Path(root) / name for name in ("first.npz", "second.npz")]
+            report = first.with_name("calibration.json")
+            report.write_text(json.dumps(cal.report))
+            np.savez(first, xyz=[[0, 0, 2]], rgb=[[1, 2, 3]])
+            np.savez(
+                second, xyz=[[0.03, 0, 3], [0.06, 0, 3]], rgb=[[4, 5, 6], [7, 8, 9]]
+            )
+            _, (xyz, rgb) = combine_scans.fill_gaps([first, second], cal)
+            np.testing.assert_array_equal(xyz, [[0.06, 0, 3]])
+            np.testing.assert_array_equal(rgb, [[7, 8, 9]])
+            report.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "Different calibration"):
+                list(combine_scans.fill_gaps([first], cal))
+
+    def test_weighted_scans(self):
+        """Keep agreeing depths, reject outlier colours and resolve a local tie."""
+        cal = Mock(rectification_0=np.eye(3), disparity_to_3d=np.eye(4))
+        cal.disparity_to_3d[2, 3] = 900
+        cal.disparity_to_3d[3, 2] = 2.5
+        samples = np.zeros((5, combine_scans.WIDTH * combine_scans.HEIGHT, 6))
+        tile = 10 * combine_scans.WIDTH + 10
+        samples[:, tile, 2] = [2, 2, 2.01, 3, 4]
+        samples[3:, tile, 3] = 255
+        xyz, rgb = combine_scans.combine_tiles(samples, cal)
+        self.assertGreater(xyz[0, 2], 2)
+        self.assertLess(xyz[0, 2], 2.00333)
+        self.assertEqual(rgb[0, 0], 0)
+        reverse, _ = combine_scans.combine_tiles(samples[::-1], cal)
+        np.testing.assert_allclose(reverse, xyz)
+        samples[:, :, 2] = 2
+        samples[:, tile, 2] = [2, 3, 3, 2, 0]
+        samples[:, tile + 1, 2] = [4, 0, 0, 0, 0]
+        xyz, _ = combine_scans.combine_tiles(samples, cal)
+        self.assertEqual(len(xyz), samples.shape[1] - 1)
+        np.testing.assert_allclose(xyz[:, 2], 2)
 
     def test_featureless_room(self):
         """A completely uniform pair must not produce a wall of invented depth."""
         blank = np.full((108, 192), 120, np.uint8)
-        self.assertFalse(room.disparity(blank, blank, block=9).any())
+        self.assertFalse(room.disparity(blank, blank, block=9, span=64).any())
+
+    def test_plane_fit_preserves_furniture(self):
+        """Flatten noisy walls and floors without moving a matching-colour cabinet."""
+        u, v = np.mgrid[-0.6:0.6:0.02, -0.5:0.5:0.02].reshape(2, -1)
+        jitter = np.random.default_rng(7).uniform(-0.01, 0.01, len(u))
+        wall = np.column_stack((u, v, 3 + jitter))
+        floor = np.column_stack((u, 1 + jitter, 2 + v))
+        cabinet = wall - [0, 0, 0.45]
+        xyz = np.vstack((wall, floor, cabinet))
+        original = xyz.copy()
+        axes = np.eye(3)
+        planes = [
+            (np.array([0, 0, 3]), axes[2], axes[:2]),
+            (np.array([0, 1, 0]), axes[1], axes[[0, 2]]),
+        ]
+        fitted = room.flatten_surfaces(xyz, np.full_like(xyz, 120), planes)
+        back, bottom, front = np.split(fitted, 3)
+        np.testing.assert_allclose(back[:, 2], 3)
+        np.testing.assert_allclose(bottom[:, 1], 1)
+        np.testing.assert_array_equal(front, cabinet)
+        np.testing.assert_array_equal(xyz, original)
 
     def test_side_view(self):
         """A floor and back wall support gap filling without changing the input cloud."""
@@ -289,7 +402,14 @@ class ThrowTest(unittest.TestCase):
         offsets = np.array(
             [[80, 0, 90], [81, 0, 94], [79, 0, 98], [0, 80, 0], [120, 80, 0]], float
         )
-        np.testing.assert_array_equal(room.stable_offsets(offsets), [80, 0, 0])
+        expected = 3 / (1 / 79 + 1 / 80 + 1 / 81)
+        np.testing.assert_allclose(room.stable_offsets(offsets), [expected, 0, 0])
+
+    def test_five_pair_depth_average(self):
+        """Average physical depths even for negative disparity and a lens shift."""
+        offsets = np.array([-20, -20, -20, -21, -21], dtype=np.float32)[:, None]
+        result = room.stable_offsets(offsets, shift=1)
+        np.testing.assert_allclose(1 / (result + 1), [(-3 / 19 - 2 / 20) / 5])
 
     def test_scan_before_throw(self):
         """Scan a textured wall, reload matching calibration and preserve the scan offline."""
@@ -318,12 +438,33 @@ class ThrowTest(unittest.TestCase):
             path = Path(root) / "calibration.json"
             path.write_text(json.dumps(report))
             calibration = throw.RectifiedPreview(path)
-            folder, result = throw.create_scan(calibration, capture)
+            import plotly.graph_objects as go
+
+            overview = go.Figure()
+            with patch.object(go, "Figure", return_value=overview):
+                folder, result = throw.create_scan(calibration, capture)
             self.assertEqual(capture.call_count, 5)
-            self.assertEqual(result["plot"]["data"][0]["name"], "Room")
-            self.assertEqual(
-                [trace["type"] for trace in result["plot"]["data"]], ["scatter3d"]
-            )
+            self.assertTrue(result["detail"])
+            viewer = (folder / "detail.html").read_text()
+            self.assertIn('id="scene"', viewer)
+            self.assertNotIn("Plotly", viewer)
+            for removed in ('id="walk"', 'id="eye"', 'data-angle=', 'data-step='):
+                self.assertNotIn(removed, viewer)
+            self.assertNotIn("plot", result)
+            self.assertTrue((folder / "path.html").is_file())
+            self.assertFalse(overview.layout.updatemenus)
+            for token in ("RGB", "XYZ", "UV", "PHOTO", "RIGHT", "PROJECTION", "MEASURED", "SIZE"):
+                self.assertNotIn(f"__{token}__", viewer)
+            self.assertIn("detail points", result["summary"])
+            stored = np.load(folder / "pairs.npy", mmap_mode="r")
+            self.assertEqual(stored.shape, (5, 2, 864, 1536, 3))
+            np.testing.assert_array_equal(stored[0, 0], left)
+            with np.load(folder / "detail.npz") as detailed:
+                self.assertEqual(int(detailed["row_shift_px"]), 0)
+                self.assertEqual(int(detailed["inferred_count"]), 0)
+                self.assertIn("estimated_xyz", detailed)
+            self.assertEqual(overview.data[0].name, "Room")
+            self.assertEqual([trace.type for trace in overview.data], ["scatter3d"])
             scan = room.saved_scan(throw.RectifiedPreview(path))
             self.assertEqual(scan, folder / "room.npz")
             xyz, _ = room.load_room(scan)
@@ -351,7 +492,7 @@ class ThrowTest(unittest.TestCase):
                 replay = throw.track(recording)
             self.assertIn("Saved scan", replay["summary"])
             self.assertEqual(
-                replay["plot"]["data"][1]["x"], result["plot"]["data"][0]["x"]
+                replay["plot"]["data"][1]["x"], list(overview.data[0].x)
             )
 
     def test_missing_timestamp(self):

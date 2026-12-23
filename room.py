@@ -25,10 +25,9 @@ def background(folder, pairs, calibration):
     return np.median(samples, axis=0).astype(np.uint8)
 
 
-def disparity(left, right, block=7):
+def disparity(left, right, block, span):
     """Find horizontal offsets, keeping only matches confirmed in both directions."""
     # Padding lets OpenCV search near the image edge. Reject matches in the padding.
-    span = left.shape[1] // 3  # 256, 128 or 64 at the scan scales
     matcher = cv2.StereoSGBM_create(
         numDisparities=span,
         blockSize=block,
@@ -67,10 +66,10 @@ def scan_room(folder, pairs, calibration):
     if views is None:
         return None
     offsets = signed_offsets(views, calibration)
-    return point_cloud(offsets, views[0], calibration)[0]
+    return point_cloud(offsets, views[0], calibration)
 
 
-def signed_offsets(views, calibration, block=7, enhance=False):
+def signed_offsets(views, calibration, block=7, enhance=False, scale=1):
     """Respect the calibrated direction of the stereo baseline."""
     left, right = [cv2.cvtColor(view, cv2.COLOR_BGR2GRAY) for view in views]
     if enhance:
@@ -80,10 +79,15 @@ def signed_offsets(views, calibration, block=7, enhance=False):
             for im in (left, right)
         ]
     # If camera 1 is on the left, the expected horizontal offset is negative.
-    sign = np.sign(calibration.disparity_to_3d[3, 2])
+    q = calibration.disparity_to_3d
+    # Search to 75 cm at every scale. OpenCV requires multiples of 16.
+    nearest = abs((q[2, 3] / 0.75 - q[3, 3]) / q[3, 2]) * scale
+    span = 16 * int(np.ceil(max(left.shape[1] / 3, nearest + 1) / 16))
+    span = min(span, left.shape[1])
+    sign = np.sign(q[3, 2])
     if sign < 0:
-        return -disparity(left[:, ::-1], right[:, ::-1], block)[:, ::-1]
-    return disparity(left, right, block)
+        return -disparity(left[:, ::-1], right[:, ::-1], block, span)[:, ::-1]
+    return disparity(left, right, block, span)
 
 
 def clean_depth(depth):
@@ -119,10 +123,8 @@ def compact_cloud(depth, colour, calibration):
     """Keep one supported camera ray per 2 × 2 tile, preferring original matches."""
     cleaned, filled = clean_depth(depth)
     supported = cleaned > 0
-    coverage = 100 * supported.mean()
-    interpolated = 100 * filled.mean()
     if supported.sum() < 300:
-        return None, (coverage, interpolated)
+        return None
     height, width = depth.shape
     # Rank direct matches above interpolated samples and empty pixels.
     rank = supported.astype(np.uint8) * 2 - filled.astype(np.uint8)
@@ -138,8 +140,7 @@ def compact_cloud(depth, colour, calibration):
     q = calibration.disparity_to_3d
     z = cleaned[y, x] / 1000
     xyz = np.column_stack(((x + q[0, 3]) * z / q[2, 3], (y + q[1, 3]) * z / q[2, 3], z))
-    room = (xyz @ calibration.rectification_0, colour[y, x, ::-1])
-    return room, (coverage, interpolated)
+    return xyz @ calibration.rectification_0, colour[y, x, ::-1]
 
 
 def point_cloud(offsets, colour, calibration):
@@ -152,82 +153,39 @@ def point_cloud(offsets, colour, calibration):
     return compact_cloud(np.rint(depth), colour, calibration)
 
 
-def stable_offsets(samples):
-    """Keep pixels where at least three of five offsets agree within one pixel."""
+def stable_offsets(samples, shift=0.0):
+    """Average the depths of at least three consistent stereo pairs per pixel."""
     centre = np.median(samples, axis=0)
     agrees = (samples != 0) & (np.abs(samples - centre) <= 1)
-    centre[agrees.sum(axis=0) < 3] = 0
-    return centre
-
-
-def measure_offsets(pairs, calibration, block, enhance=False):
-    """Require each match to agree across captures at its own resolution."""
-    samples = [signed_offsets(pair, calibration, block, enhance) for pair in pairs]
-    return stable_offsets(np.stack(samples))
-
-
-def fill_gaps(fine, normal, enhanced, scale):
-    """Use coarser stereo matches only where they agree with nearby finer depths."""
-    conflict = (normal != 0) & (enhanced != 0) & (np.abs(normal - enhanced) > 1)
-    extra = np.where(conflict, 0, np.where(normal != 0, normal, enhanced))
-    if scale > 1:
-        # A shift of one reduced pixel is a shift of 'scale' full-size pixels.
-        # Each colour pixel keeps its camera ray and shares the patch's depth.
-        extra = cv2.resize(
-            extra * scale, fine.shape[::-1], interpolation=cv2.INTER_NEAREST
-        )
-        # Avoid extending a foreground object across its depth boundary.
-        disagree = (fine != 0) & (np.abs(fine - extra) > 1.5 * scale)
-        kernel = np.ones((scale + 1, scale + 1), np.uint8)
-        extra[cv2.dilate(disagree.astype(np.uint8), kernel) != 0] = 0
-    return np.where(fine == 0, extra, fine)
-
-
-def dense_offsets(pairs, calibration):
-    """Start at full detail, then cover progressively wider areas of the room."""
-    fine = np.zeros(PREVIEW_SIZE[::-1], np.float32)
-    for scale in (1, 2, 4):
-        size = (PREVIEW_SIZE[0] // scale, PREVIEW_SIZE[1] // scale)
-        views = (
-            pairs
-            if scale == 1
-            else [
-                [cv2.resize(im, size, interpolation=cv2.INTER_AREA) for im in pair]
-                for pair in pairs
-            ]
-        )
-        normal = measure_offsets(views, calibration, 9)
-        enhanced = measure_offsets(views, calibration, 9, enhance=True)
-        fine = fill_gaps(fine, normal, enhanced, scale)
-    return fine
+    # Depth is proportional to 1 / (disparity + calibration shift).
+    # The scale cancels when converting mean depth back to disparity.
+    adjusted = samples + shift
+    agrees &= adjusted != 0
+    count = agrees.sum(axis=0)
+    depths = np.divide(1, adjusted, out=np.zeros_like(adjusted), where=agrees)
+    total = depths.sum(axis=0)
+    valid = (count >= 3) & (total != 0)
+    averaged = np.divide(count, total, out=np.zeros_like(centre), where=valid)
+    return np.where(valid, averaged - shift, 0)
 
 
 def capture_room(calibration, capture):
     """Scan a static room using five synchronised uncompressed stereo pairs."""
     if json.loads(calibration.path.read_text()) != calibration.report:
         raise ValueError("Calibration changed. Restart the viewer before scanning.")
-    pairs = []
-    for _ in range(5):
-        views = []
-        for (pixels, _settings), maps in zip(capture(), calibration.maps):
-            image = np.frombuffer(pixels, np.uint8).reshape(HEIGHT, WIDTH, 3)
-            reduced = cv2.resize(image, PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
-            views.append(cv2.remap(reduced, *maps, cv2.INTER_LINEAR))
-        pairs.append(views)
-    stable = dense_offsets(pairs, calibration)
-    colour = np.median([pair[0] for pair in pairs], axis=0).astype(np.uint8)
-    room, (coverage, filled) = point_cloud(stable, colour, calibration)
-    if room is None or coverage - filled < 1:
-        raise ValueError(
-            "Too few stable matches. Keep the scene still and check lighting and focus."
-        )
-    return room, (coverage, filled)
+    return [
+        [np.frombuffer(pixels, np.uint8).reshape(HEIGHT, WIDTH, 3)
+         for pixels, _settings in capture()]
+        for _ in range(5)
+    ]
 
 
 def saved_scan(calibration):
     """Find the latest completed scan made with these exact calibration parameters."""
     scans = calibration.path.parent / "scans"
     for path in sorted(scans.glob("*/room.npz"), reverse=True):
+        if path.parent.name.endswith("-high"):
+            continue  # Keep old full-resolution scans out of new throw graphs.
         if (
             json.loads((path.parent / "calibration.json").read_text())
             == calibration.report
@@ -236,13 +194,16 @@ def saved_scan(calibration):
     return None
 
 
-def load_room(path):
+def load_room(path, *, playback=False):
     """Read the frozen scan that travelled with a throw."""
     with np.load(path, allow_pickle=False) as data:
-        return data["xyz"], data["rgb"]
+        measured = data["xyz"], data["rgb"]
+        if playback and "estimated_xyz" in data:
+            return (*measured, (data["estimated_xyz"], data["estimated_rgb"]))
+        return measured
 
 
-def boundary(points, axis, direction=1):
+def boundary(points, axis, direction=1, perpendicular=None):
     """Find a broad, nearly axis-aligned outer plane using robust consensus."""
     rng = np.random.default_rng(7)
     coordinates = direction * points[:, axis]
@@ -254,6 +215,8 @@ def boundary(points, axis, direction=1):
     distance = sample @ normals.T - (a * normals).sum(axis=1)
     scores = (np.abs(distance) < 0.04).sum(axis=0)
     scores[np.abs(normals[:, axis]) < 0.96] = 0
+    if perpendicular is not None:
+        scores[np.abs(normals @ perpendicular) > 0.05] = 0
     best = scores.argmax()
     if scores[best] < 450:
         return None
@@ -422,7 +385,13 @@ def furniture_fill(xyz, rgb, back):
                     rgb[side][valid],
                 )
                 # Anchor the front seam and fade in measured relief over 6 cm.
-                fill = (distance > 0) & (distance * cell <= 0.12)
+                # A gap between two observed side edges can be wider than
+                # the reach allowed for an unsupported end of the panel.
+                observed = distance == 0
+                bracketed = np.maximum.accumulate(observed, axis=1)
+                bracketed &= np.maximum.accumulate(observed[:, ::-1], axis=1)[:, ::-1]
+                reach = np.where(bracketed, 0.16, 0.12)
+                fill = (distance > 0) & (distance * cell <= reach)
                 patch = np.empty((fill.sum(), 3))
                 patch[:, along], patch[:, 2] = u[fill], z[fill]
                 patch[:, axis] = edge + surface[fill, 0] * np.minimum(
@@ -432,13 +401,83 @@ def furniture_fill(xyz, rgb, back):
                 yield patch, colours, np.eye(3)[axis]
 
 
+def flatten_surfaces(xyz, rgb, planes):
+    """Project supported surface points onto their closest plane for display only."""
+    result = xyz.copy()
+    best = np.full(len(xyz), np.inf)
+    for centre, normal, basis in planes:
+        offsets = (xyz - centre) @ normal
+        # Allow more depth noise on distant walls than on the floor.
+        limit = 0.025 if abs(normal[1]) > 0.96 else 0.065
+        near = np.flatnonzero(np.abs(offsets) < limit)
+        if len(near) < 100:
+            continue
+
+        # Count local support in 2 cm cells on the plane. Furniture far from
+        # the plane cannot vote, even if it has the same colour as the wall.
+        cells = np.floor((xyz[near] - centre) @ basis.T / 0.02).astype(int)
+        cells -= cells.min(axis=0)
+        x, y = cells.T
+        core = np.abs(offsets[near]) < limit * 0.6
+        grid = np.zeros((y.max() + 1, x.max() + 1, 5), np.float32)
+        np.add.at(
+            grid,
+            (y, x),
+            np.column_stack((np.ones(len(near)), core, rgb[near] * core[:, None])),
+        )
+        local = cv2.boxFilter(
+            grid, -1, (7, 7), normalize=False, borderType=cv2.BORDER_CONSTANT
+        )[y, x]
+        count, votes = local[:, :2].T
+        colour = local[:, 2:] / np.maximum(votes[:, None], 1)
+        supported = (votes >= 8) & (votes >= 0.6 * count)
+        similar = np.max(np.abs(colour - rgb[near]), axis=1) < 24
+        fit = near[supported & similar & (np.abs(offsets[near]) < best[near])]
+        result[fit] = xyz[fit] - offsets[fit, None] * normal
+        best[fit] = np.abs(offsets[fit])
+    return result
+
+
+def estimate_floor(xyz, rgb, floor):
+    """Project below-floor outliers along their camera rays near observed floor."""
+    centre, normal, basis = floor
+    height = centre @ normal
+    distance = xyz @ normal - height
+    support = xyz[np.abs(distance) < 0.035]
+    below = distance > 0.08
+    if height <= 0.1 or len(support) < 300 or not below.any():
+        return xyz[:0], rgb[:0]
+
+    projected = xyz[below] * (height / (height + distance[below]))[:, None]
+    # Limit estimates to 45 cm from an observed floor sample.
+    cells = np.rint(np.vstack((support, projected)) @ basis.T / 0.02).astype(int)
+    cells -= cells.min(axis=0)
+    mask = np.ones(tuple(cells.max(axis=0) + 1), np.uint8)
+    mask[tuple(cells[: len(support)].T)] = 0
+    nearest = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    close = nearest[tuple(cells[len(support) :].T)] * 0.02 <= 0.45
+    return projected[close], rgb[below][close]
+
+
 def complete_room(room):
     """Trim stray points outside strong boundaries and estimate holes in plane space."""
+    if len(room) == 3:
+        # Current scans already carry the fitted detail layer. Re-fitting
+        # from its smaller playback sample can move the floor and furniture.
+        return room[:2], room[2] if len(room[2][0]) else None
     xyz, rgb = room
     if len(xyz) < 1000:
         return room, None
-    planes = [boundary(xyz, axis) for axis in (1, 2, 0)]
-    planes.append(boundary(xyz, 0, -1))
+    back = boundary(xyz, 2)
+    floor = boundary(xyz, 1)
+    if back is not None:
+        # Distant stereo mismatches can form a false slope below the wall.
+        # Estimate the floor from points clear of that wall.
+        centre, normal, _ = back
+        foreground = xyz[(xyz - centre) @ normal < -0.25]
+        if len(foreground) >= 1000:
+            floor = boundary(foreground, 1, perpendicular=normal) or floor
+    planes = [floor, back, boundary(xyz, 0), boundary(xyz, 0, -1)]
     planes = [p for p in planes if p is not None]
     if len(planes) < 2 or not any(abs(n[0]) < 0.5 for _, n, _ in planes):
         return room, None
@@ -456,37 +495,61 @@ def complete_room(room):
         [(xyz - c) @ n <= (0.30 if n[2] > 0.96 else 0.08) for c, n, _ in planes]
     )
     keep |= nearby & connected_points(xyz)
+    additions, colours = [], []
+    floor_points = floor_colours = None
+    if floor is not None:
+        projected, tint = estimate_floor(xyz, rgb, floor)
+        valid = inside(projected)
+        floor_points, floor_colours = projected[valid], tint[valid]
+        additions.append(floor_points)
+        colours.append(floor_colours)
     xyz, rgb = xyz[keep], rgb[keep]
     connected = connected_points(xyz)
+    if floor is not None:
+        connected |= np.abs((xyz - floor[0]) @ floor[1]) < 0.025
     if connected.sum() >= 0.8 * len(xyz):
         xyz, rgb = xyz[connected], rgb[connected]
-    additions, colours = [], []
-    for centre, normal, basis in planes:
-        offsets = (xyz - centre) @ normal
-        near = np.abs(offsets) < 0.08
-        if near.sum() < 300:
-            continue
-        # Work in metres on the surface so steep viewing angles don't leave stripes.
-        cell = 0.012
-        uv = np.rint((xyz[near] - centre) @ basis.T / cell).astype(np.int32)
-        origin = uv.min(axis=0)
-        uv -= origin
-        mask = np.zeros(tuple(uv.max(axis=0)[::-1] + 1), np.uint8)
-        cv2.fillConvexPoly(mask, cv2.convexHull(uv), 1)
-        x, y = uv.T
-        distance, surface = local_surface(mask.shape, x, y, offsets[near], rgb[near])
-        v, u = np.nonzero((mask > 0) & (distance > 0) & (distance * cell <= 0.45))
-        patches = centre + ((np.column_stack([u, v]) + origin) * cell) @ basis
-        patches += surface[v, u, :1] * normal
+    measured = xyz
+    xyz = flatten_surfaces(measured, rgb, planes)
+    for patches, tint, normal in surface_patches(xyz, rgb, planes, floor, floor_points, floor_colours):
         valid = inside(patches) & visible_fill(xyz, patches, normal)
         additions.append(patches[valid])
-        colours.append(np.rint(surface[v[valid], u[valid], 1:]).astype(np.uint8))
+        colours.append(tint[valid])
     for plane in planes:
         if plane[1][2] > 0.96:
-            for patch, colour, side_normal in furniture_fill(xyz, rgb, plane):
+            for patch, colour, side_normal in furniture_fill(measured, rgb, plane):
                 valid = inside(patch) & visible_fill(xyz, patch, side_normal)
                 additions.append(patch[valid])
                 colours.append(colour[valid])
     if not additions or not any(map(len, additions)):
         return (xyz, rgb), None
     return (xyz, rgb), (np.vstack(additions), np.vstack(colours))
+
+
+def surface_patches(xyz, rgb, planes, floor=None, floor_points=None, floor_colours=None):
+    """Bridge holes in physical space, carrying nearby relief and colour into each patch."""
+    for plane in planes:
+        centre, normal, basis = plane
+        offsets = (xyz - centre) @ normal
+        near = np.abs(offsets) < 0.08
+        if near.sum() < 300:
+            continue
+        samples, relief, tint = xyz[near], offsets[near], rgb[near]
+        if plane is floor:
+            # Use projected colours to bridge short gaps in the estimated layer.
+            samples = np.vstack((samples, floor_points))
+            tint = np.vstack((tint, floor_colours))
+            relief = np.zeros(len(samples))
+        # Work in metres on the surface so steep viewing angles don't leave stripes.
+        cell = 0.012
+        uv = np.rint((samples - centre) @ basis.T / cell).astype(np.int32)
+        origin = uv.min(axis=0)
+        uv -= origin
+        mask = np.zeros(tuple(uv.max(axis=0)[::-1] + 1), np.uint8)
+        cv2.fillConvexPoly(mask, cv2.convexHull(uv), 1)
+        x, y = uv.T
+        distance, surface = local_surface(mask.shape, x, y, relief, tint)
+        v, u = np.nonzero((mask > 0) & (distance > 0) & (distance * cell <= 0.45))
+        patches = centre + ((np.column_stack([u, v]) + origin) * cell) @ basis
+        patches += surface[v, u, :1] * normal
+        yield patches, np.rint(surface[v, u, 1:]).astype(np.uint8), normal

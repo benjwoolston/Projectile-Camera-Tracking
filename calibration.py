@@ -21,6 +21,27 @@ def find_corners(image, pattern):
     flags = cv2.CALIB_CB_ACCURACY if image.shape[1] == WIDTH else 0
     try:
         found, corners = cv2.findChessboardCornersSB(gray, pattern, flags=flags)
+        if not found:
+            # Retry dim or low-contrast boards without changing the saved pixels.
+            flags |= cv2.CALIB_CB_NORMALIZE_IMAGE
+            if image.shape[1] == WIDTH:
+                flags |= cv2.CALIB_CB_EXHAUSTIVE
+            found, corners = cv2.findChessboardCornersSB(gray, pattern, flags=flags)
+        if not found and image.shape[1] == WIDTH:
+            # A board can be easier to identify at preview scale. Refine on
+            # the original capture so the saved points retain full precision.
+            small = cv2.resize(gray, PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
+            found, corners = cv2.findChessboardCornersSB(small, pattern, flags=0)
+            if found:
+                scale = np.array([gray.shape[1], gray.shape[0]], np.float32)
+                scale /= PREVIEW_SIZE
+                seed = (corners + 0.5) * scale - 0.5
+                corners = cv2.cornerSubPix(
+                    gray, seed.copy(), (5, 5), (-1, -1),
+                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+                )
+                if np.any(np.linalg.norm(corners - seed, axis=-1) > 2):
+                    return None
     except cv2.error as error:
         raise ValueError(
             "Could not detect corners. Check the board dimensions."
@@ -109,18 +130,25 @@ class CalibrationSession:
                 f"Skew {abs(skew_ns) / 1000:.1f} µs exceeds {limit_us} µs. Try again."
             )
         images, grids = [], []
-        for camera_id, (pixels, settings) in enumerate(frames):
+        for pixels, _ in frames:
             if len(pixels) != WIDTH * HEIGHT * 3:
                 raise ValueError("Incomplete full-resolution image. Try again.")
             image = np.frombuffer(pixels, np.uint8).reshape(HEIGHT, WIDTH, 3)
-            grid = find_corners(image, self.pattern)
-            if grid is None:
-                raise ValueError(
-                    f"Camera {camera_id} missed the board. Check the square counts, "
-                    "move closer and keep the full board and white border visible."
-                )
             images.append(image)
-            grids.append(order_corners(grid))
+            grids.append(find_corners(image, self.pattern))
+        missed = [i for i, grid in enumerate(grids) if grid is None]
+        if missed:
+            who = "Both cameras" if len(missed) == 2 else f"Camera {missed[0]}"
+            dim = any(np.percentile(images[i][::8, ::8], 99) < 60 for i in missed)
+            advice = (
+                "The image is dark. Try Auto exposure or brighter lighting."
+                if dim else "Keep the whole board and white border visible in both views."
+            )
+            cols, rows = self.pattern
+            raise ValueError(
+                f"{who} missed the {cols + 1} × {rows + 1} board. {advice} Hold still."
+            )
+        grids = [order_corners(grid) for grid in grids]
 
         # A 90° ordering mismatch can survive the per-image check on a tilted board.
         # This rig has two nearly parallel cameras with the same roll.

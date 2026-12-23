@@ -1,0 +1,367 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Room detail</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; background:#101416; color:#e9f4f3; font:15px/1.5 system-ui; display:grid; grid-template-rows:minmax(0,1fr) auto; height:100dvh }
+  body.inspecting { grid-template-columns:clamp(315px,30vw,460px) minmax(0,1fr) }
+  aside { padding:18px; background:#192123; overflow:auto; grid-row:1; grid-column:1 }
+  footer { grid-column:1/-1; background:#152022; border-top:1px solid #334245; padding:10px 14px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-size:14px }
+  #inspect { margin-left:auto; color:#91edd1 }
+  #inspect[aria-pressed=true] { color:#101416 }
+  #hint { color:#adc5c3; font-size:13px }
+  #notice { position:absolute; top:10px; left:12px; margin:0; background:#101416e6; color:#efd197; padding:4px 8px; border-radius:4px; font-size:12px; pointer-events:none }
+  #notice:empty { display:none }
+  h1 { font-size:24px; margin:0 }
+  h2 { font-size:17px; margin:24px 0 4px }
+  p { color:#b4c8ca; margin:6px 0 16px }
+  canvas { width:100%; cursor:crosshair; touch-action:none; background:#080c0d }
+  button { background:#243234; padding:7px 13px; color:inherit; border:1px solid #516365; border-radius:7px; cursor:pointer }
+  button:hover { border-color:#8de4be }
+  button[aria-pressed=true] { color:#101416; background:#96e6ca }
+  #cameras { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 }
+  #blend { vertical-align:middle; accent-color:#96e6ca; width:45% }
+  output { display:block; font:14px/1.6 monospace; color:#96e6ca; white-space:pre-line; margin:12px 0 }
+  #plot { position:relative; min-width:0; min-height:0; grid-row:1 }
+  .inspecting #plot { grid-column:2 }
+  #scene { display:block; height:100%; cursor:grab }
+  #scene:active { cursor:grabbing }
+  #hover { position:absolute; bottom:0; left:12px; background:#101416db; pointer-events:none }
+  @media(max-width:750px){
+    body.inspecting { grid-template-columns:100%; grid-template-rows:minmax(0,1fr) minmax(0,0.8fr) auto }
+    .inspecting #plot { grid-column:1 }
+    aside { grid-row:2; padding:12px }
+    footer { gap:6px; padding:8px }
+    #hint { font-size:12px; flex:1 }
+  }
+</style>
+<aside hidden>
+  <h1>Inspect room</h1>
+  <p>__LABEL__</p>
+  <div id="cameras">
+    <button data-camera="0">Camera 0</button>
+    <button data-camera="1">Camera 1</button>
+  </div>
+  <label id="comparison">3D <input type="range" id="blend" min="0" max="100" value="0" aria-label="Photo opacity"> Photo</label>
+  <h2>Inspect a region</h2>
+  <p>Drag a box on camera 0 to isolate a surface. Black gaps have no reconstruction.</p>
+  <canvas id="camera"></canvas>
+  <button id="all">Whole room</button>
+  <label><input type="checkbox" id="fill" checked> Show estimated surfaces</label>
+  <div id="furniture"><label><input type="checkbox" id="shell" checked> Include inferred furniture faces</label></div>
+  <output id="count"></output>
+  <h2>Measure in 3D</h2>
+  <p>Drag to rotate, Shift-drag to pan and scroll to zoom. Click two stereo points to measure distance. Estimated surfaces are excluded.</p>
+  <output id="measurement"></output>
+  <button id="clear">Clear points</button>
+  <p>Metres from camera 0. X increases right, Y down and Z forward. Blank walls and repeated edges can produce gaps or incorrect depths. Check dimensions against a tape measure.</p>
+</aside>
+<div id="plot">
+  <canvas id="scene"></canvas>
+  <p id="notice"></p>
+  <output id="hover"></output>
+</div>
+<footer>
+  <span id="hint">Drag to rotate · Shift-drag to pan · Scroll to zoom</span>
+  <button id="inspect" aria-pressed="false">Inspect</button>
+</footer>
+<script>
+  const [width, height] = __SIZE__;
+  const {rotation:r, focal, cx:principalX, cy:principalY, baseline, shift, inferred} = __PROJECTION__;
+  const blend = document.querySelector("#blend");
+  const comparison = document.querySelector("#comparison");
+  let camera = null;
+  const inspect = document.querySelector("#inspect");
+  const sidebar = document.querySelector("aside");
+  const notice = document.querySelector("#notice");
+  if (shift) notice.textContent = "Scan corrected by "+Math.abs(shift)+" px · Check calibration";
+  function inspectMode(open) {
+    sidebar.hidden = !open;
+    document.body.classList.toggle("inspecting",open);
+    inspect.setAttribute("aria-pressed",String(open));
+    inspect.textContent=open ? "Close" : "Inspect";
+    if (!open) {
+      measure([]);
+      if (camera!==null) resetView();
+    }
+  }
+  inspect.onclick = () => inspectMode(sidebar.hidden);
+  const canvas = document.querySelector("#camera");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  const photo = new Image();
+  photo.onload = () => { ctx.drawImage(photo, 0, 0); redraw(); };
+  photo.src = "data:image/jpeg;base64,__PHOTO__";
+  const right = new Image();
+  right.onload = redraw;
+  right.src = "data:image/jpeg;base64,__RIGHT__";
+
+  /** Decode the packed point arrays once for all selections. */
+  function unpack(encoded, Type) {
+    const raw = atob(encoded);
+    const bytes = new Uint8Array(raw.length);
+    for (let i=0; i<raw.length; i++) bytes[i]=raw.charCodeAt(i);
+    return new Type(bytes.buffer);
+  }
+  const xyz = unpack("__XYZ__", Float32Array);
+  const rgb = unpack("__RGB__", Uint8Array);
+  const uv = unpack("__UV__", Uint16Array);
+  const measured = __MEASURED__;
+  const fill = document.querySelector("#fill");
+  const shell = document.querySelector("#shell");
+  document.querySelector("#furniture").hidden = !inferred;
+  // Keep the original point indices so clicks use the exact stereo coordinates.
+  const scene = document.querySelector("#scene");
+  const view = scene.getContext("2d", {alpha:false});
+  const hover = document.querySelector("#hover");
+  const selected = new Uint32Array(xyz.length / 3);
+  let total, stereo, centre, bounds, yaw, pitch, zoom, panX, panY;
+  let frame, depth, ids, pending = false, drag, start, picked = [];
+
+  /** Coalesce pointer events into one redraw per display frame. */
+  function redraw() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(draw);
+  }
+
+  /** Fit the selected points using the same scale on all three axes. */
+  function showRegion(x0=0, y0=0, x1=width, y1=height) {
+    total = stereo = 0;
+    const low = [Infinity,Infinity,Infinity], high = [-Infinity,-Infinity,-Infinity];
+    for (let i=0; i<selected.length; i++) {
+      const u=uv[2*i], v=uv[2*i+1];
+      if (u<x0 || u>x1 || v<y0 || v>y1) continue;
+      selected[total++] = i;
+      if (i<measured) stereo++;
+      for (let k=0; k<3; k++) {
+        low[k] = Math.min(low[k],xyz[3*i+k]);
+        high[k] = Math.max(high[k],xyz[3*i+k]);
+      }
+    }
+    centre = low.map((n,k) => total ? (n+high[k])/2 : 0);
+    document.querySelector("#count").textContent = total ?
+      stereo.toLocaleString()+" stereo points\n"+(total-stereo).toLocaleString()+" estimates available" :
+      "No points here. Try a larger selection.";
+    measure([]);
+    resetView();
+  }
+
+  /** Fit the selected cloud, or align it with a reference photo. */
+  function resetView(index=null) {
+    camera = index;
+    comparison.hidden = camera===null;
+    blend.value = 0;
+    for (const button of document.querySelectorAll("#cameras button")) {
+      button.setAttribute("aria-pressed", String(Number(button.dataset.camera)===camera));
+    }
+    yaw = 0;
+    pitch = camera===null ? 0.28 : 0;
+    // Keep the same scale as the graph rotates.
+    const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
+    let left=Infinity, right=-Infinity, top=Infinity, bottom=-Infinity;
+    for (let n=0; n<total; n++) {
+      const j=3*selected[n];
+      const x=xyz[j]-centre[0], y=xyz[j+1]-centre[1], z=xyz[j+2]-centre[2];
+      const u=x*c+z*s, v=y*cp-(z*c-x*s)*sp;
+      left=Math.min(left,u);
+      right=Math.max(right,u);
+      top=Math.min(top,v);
+      bottom=Math.max(bottom,v);
+    }
+    bounds = total ? [Math.max(0.01,right-left),Math.max(0.01,bottom-top),
+                      (left+right)/2,(top+bottom)/2] : [1,1,0,0];
+    zoom = 1;
+    panX = panY = 0;
+    redraw();
+  }
+
+  /** Project into a reusable pixel buffer. Only the closest point colours each pixel. */
+  function draw() {
+    pending = false;
+    const w=scene.width, h=scene.height;
+    if (!w || !h) return;
+    if (!frame || frame.width!==w || frame.height!==h) {
+      frame = view.createImageData(w,h);
+      depth = new Float32Array(w*h);
+      ids = new Int32Array(w*h);
+    }
+    depth.fill(Infinity);
+    ids.fill(-1);
+    const pixels = frame.data;
+    pixels.fill(0);
+    const [cx,cy,cz] = centre;
+    const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
+    const perspective=camera!==null;
+    const scale=perspective ? zoom*Math.min(w/width,h/height) :
+      0.92*zoom*Math.min(w/bounds[0], h/bounds[1]);
+    const ox=w/2+panX-scale*(perspective ? width/2 : bounds[2]);
+    const oy=h/2+panY-scale*(perspective ? height/2 : bounds[3]);
+    // Reproject actual XYZ with the same rectification as the two photos.
+    // The offset applies only to camera 1's original image rows.
+    let u, v, d;
+    function project(j) {
+      const x=xyz[j], y=xyz[j+1], z=xyz[j+2];
+      if (perspective) {
+        d=r[6]*x+r[7]*y+r[8]*z;
+        u=ox+scale*(principalX+focal*(r[0]*x+r[1]*y+r[2]*z-camera*baseline)/d);
+        v=oy+scale*(principalY+focal*(r[3]*x+r[4]*y+r[5]*z)/d+camera*shift);
+      } else {
+        const away=(z-cz)*c-(x-cx)*s;
+        u=ox+scale*((x-cx)*c+(z-cz)*s);
+        v=oy+scale*((y-cy)*cp-away*sp);
+        d=away*cp+(y-cy)*sp;
+      }
+      u=Math.round(u);
+      v=Math.round(v);
+    }
+    const count=fill.checked ? total : stereo;
+    for (let n=0; n<count; n++) {
+      const i=selected[n], j=3*i;
+      if (!shell.checked && i>=selected.length-inferred) break;
+      project(j);
+      const radius=i<measured || (perspective && scale<0.75) ? 1 : 2;
+      if (u<0 || v<0 || u>=w || v>=h) continue;
+      for (let row=Math.max(0,v-radius); row<=Math.min(h-1,v+radius); row++) {
+        const end=row*w+Math.min(w-1,u+radius);
+        for (let p=row*w+Math.max(0,u-radius); p<=end; p++) {
+          if (d>=depth[p]) continue;
+          depth[p]=d;
+          ids[p]=i;
+          pixels[4*p]=rgb[j];
+          pixels[4*p+1]=rgb[j+1];
+          pixels[4*p+2]=rgb[j+2];
+          pixels[4*p+3]=255;
+        }
+      }
+    }
+    view.putImageData(frame,0,0);
+    const reference = camera===1 ? right : photo;
+    if (perspective && reference.naturalWidth && Number(blend.value)) {
+      view.globalAlpha=Number(blend.value)/100;
+      view.drawImage(reference,ox,oy,width*scale,height*scale);
+      view.globalAlpha=1;
+    }
+    view.strokeStyle=view.fillStyle="#ffb04e";
+    view.lineWidth=2;
+    view.beginPath();
+    for (const i of picked) {
+      project(3*i);
+      view.lineTo(u,v);
+      view.fillRect(u-4,v-4,8,8);
+    }
+    view.stroke();
+  }
+
+  /** Limit pixel storage even on large Retina displays. */
+  new ResizeObserver(() => {
+    const w=scene.clientWidth, h=scene.clientHeight;
+    const ratio=Math.min(1.5,1500/w,1000/h);
+    scene.width=Math.round(w*ratio);
+    scene.height=Math.round(h*ratio);
+    redraw();
+  }).observe(scene);
+
+  /** Look up the point that actually won the depth test. */
+  function pointAt(event) {
+    const u=Math.floor(event.offsetX*scene.width/scene.clientWidth);
+    const v=Math.floor(event.offsetY*scene.height/scene.clientHeight);
+    return ids?.[v*scene.width+u] ?? -1;
+  }
+
+  /** Show the camera coordinates in metres. */
+  function coordinates(i) {
+    return ["X","Y","Z"].map((axis,k) => axis+" "+xyz[3*i+k].toFixed(3)).join("  ");
+  }
+
+  /** Measure only original stereo points, independent of the viewing angle. */
+  function measure(points) {
+    picked=points;
+    const lines=points.map((i,k) => (k ? "B  " : "A  ")+coordinates(i));
+    if (points.length===2) {
+      const [a,b]=points;
+      const delta=[0,1,2].map(k => xyz[3*a+k]-xyz[3*b+k]);
+      lines.push("Distance ≈ "+Math.hypot(...delta).toFixed(3)+" m");
+    }
+    document.querySelector("#measurement").textContent=lines.join("\n");
+    redraw();
+  }
+
+  scene.onpointerdown = event => {
+    scene.setPointerCapture(event.pointerId);
+    drag={x:event.clientX,y:event.clientY,yaw,pitch,panX,panY,pan:event.shiftKey};
+    hover.textContent="";
+  };
+  scene.onpointermove = event => {
+    if (!drag) {
+      const i=pointAt(event);
+      hover.textContent=i<0 ? "" : i<measured ? coordinates(i)+" m" :
+        i>=selected.length-inferred ? "Inferred furniture face" : "Estimated surface";
+      return;
+    }
+    const dx=event.clientX-drag.x, dy=event.clientY-drag.y;
+    if (!drag.moved && Math.hypot(dx,dy)<4) return;
+    drag.moved=true;
+    if (drag.pan) {
+      panX=drag.panX+dx*scene.width/scene.clientWidth;
+      panY=drag.panY+dy*scene.height/scene.clientHeight;
+    } else {
+      if (camera!==null) resetView();
+      yaw=drag.yaw+dx*0.006;
+      pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,drag.pitch-dy*0.006));
+    }
+    redraw();
+  };
+  scene.onpointerup = event => {
+    const i=pointAt(event);
+    if (!sidebar.hidden && drag && !drag.moved && i>=0 && i<measured) {
+      measure(picked.length===1 ? [picked[0],i] : [i]);
+    }
+    drag=null;
+  };
+  scene.onpointercancel = () => { drag=null; };
+  scene.onpointerleave = () => { hover.textContent=""; };
+  scene.onwheel = event => {
+    event.preventDefault();
+    zoom=Math.min(12,Math.max(0.2,zoom*Math.exp(-event.deltaY*0.001)));
+    redraw();
+  };
+  document.querySelector("#cameras").onclick = event => {
+    if (event.target.dataset.camera===undefined) return;
+    const index=Number(event.target.dataset.camera);
+    resetView(camera===index ? null : index);
+  };
+  blend.oninput = redraw;
+
+  /** Convert a drag on the scaled preview into rectified pixel bounds. */
+  function selection(event) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX-rect.left)*width/rect.width;
+    const y = (event.clientY-rect.top)*height/rect.height;
+    return [Math.min(start[0],x), Math.min(start[1],y), Math.max(start[0],x), Math.max(start[1],y)];
+  }
+  canvas.onpointerdown = event => {
+    canvas.setPointerCapture(event.pointerId);
+    start = [event.offsetX*width/canvas.clientWidth,event.offsetY*height/canvas.clientHeight];
+  };
+  canvas.onpointermove = event => {
+    if (!start) return;
+    const [x,y,right,bottom] = selection(event);
+    ctx.drawImage(photo,0,0);
+    ctx.strokeStyle="#72ffcd";
+    ctx.lineWidth=5;
+    ctx.strokeRect(x,y,right-x,bottom-y);
+  };
+  canvas.onpointerup = event => {
+    if (start) showRegion(...selection(event));
+    start = null;
+  };
+  canvas.onpointercancel = () => { start = null; };
+  document.querySelector("#all").onclick = () => { ctx.drawImage(photo,0,0); showRegion(); };
+  fill.onchange = () => { shell.disabled=!fill.checked; redraw(); };
+  shell.onchange = redraw;
+  document.querySelector("#clear").onclick = () => measure([]);
+  showRegion();
+</script>

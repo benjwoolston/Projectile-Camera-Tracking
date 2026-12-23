@@ -123,7 +123,7 @@ def status(pairs=None):
 
 
 MIN_LIMIT_US = 25
-DEFAULT_LIMIT_US = 50
+DEFAULT_LIMIT_US = 75
 MAX_LIMIT_US = 200
 
 
@@ -264,7 +264,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         except (ConnectionError, TimeoutError):
             pass
 
-    def send(self, content_type, data, status=200, stereo=None):
+    def send(self, content_type, data, status=200, stereo=None, *, embed=False):
         """Send a single uncached response with its content type and byte count."""
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -272,7 +272,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("X-Stereo", json.dumps(stereo))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Frame-Options", "SAMEORIGIN" if embed else "DENY")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -319,15 +319,15 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                             calibration, lambda: server.snapshots.capture(self.send_command, limit)
                         )
                         server.room_scan = folder / "room.npz"
-                    else:
-                        folder = record(server.snapshots, self.send_command, calibration,
-                                        server.fps, limit, server.room_scan)
-                        # The intentional preview pause is not a run of dropped frames.
-                        with frame_available:
-                            for feed in feeds:
-                                feed.change_rate(server.fps)
-                            server.pairs.change_rate(server.fps)
-                        result = track(folder)
+                        return self.send("application/json", json.dumps(result).encode())
+                    folder = record(server.snapshots, self.send_command, calibration,
+                                    server.fps, limit, server.room_scan)
+                    # The intentional preview pause is not a run of dropped frames.
+                    with frame_available:
+                        for feed in feeds:
+                            feed.change_rate(server.fps)
+                        server.pairs.change_rate(server.fps)
+                    result = track(folder)
                     png = (folder / "path.png").read_bytes()
                     result["png"] = base64.b64encode(png).decode("ascii")
                     return self.send("application/json", json.dumps(result).encode())
@@ -433,6 +433,7 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             return self.send("text/plain", f"Cannot rectify. {error}".encode(), 409)
         self.send("image/jpeg", image, stereo={
             "session": rectifier.session,
+            "detail": bool(self.server.room_scan and self.server.room_scan.with_name("detail.html").is_file()),
             "scan": self.server.room_scan.parent.name if self.server.room_scan else None,
             "baseline_mm": rectifier.baseline_mm,
             "skew_us": abs(pair[0][0] - pair[1][0]) / 1000,
@@ -447,6 +448,11 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             settings = json.dumps(dict(self.server.settings, fps=self.server.fps)).encode()
             page = self.server.page.replace(b"__CONTROLS__", settings)
             return self.send("text/html; charset=utf-8", page)
+        if resource == "detail.html":
+            scan = getattr(self.server, "room_scan", None)
+            if not scan or not scan.with_name("detail.html").is_file():
+                return self.send_error(404)
+            return self.send("text/html; charset=utf-8", scan.with_name("detail.html").read_bytes(), embed=True)
         if resource == "plotly.js":
             try:
                 from plotly.offline import get_plotlyjs

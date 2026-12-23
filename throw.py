@@ -5,6 +5,7 @@ import csv
 import json
 import queue
 import shutil
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import numpy as np
 from ball import find_ball, triangulate
 from calibration import RectifiedPreview
 from cameras import HEIGHT, THROW_END, THROW_SECONDS, WIDTH
+from detail import build_detail
 from room import boundary, capture_room, complete_room, load_room, scan_room
 
 ROOT = Path(__file__).resolve().parent / "throws"
@@ -146,38 +148,11 @@ def add_room(figure, room):
                 "color": [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in rgb],
             },
         )
-    views = [
-        ("Front", 0, -1.65, 0.12),
-        ("Left", -1.65, -0.25, 0.32),
-        ("Right", 1.65, -0.25, 0.32),
-        ("Above", 0, -0.15, 1.8),
-    ]
-    buttons = [
-        {
-            "label": label,
-            "method": "relayout",
-            "args": [{"scene.camera.eye": {"x": x, "y": y, "z": z}}],
-        }
-        for label, x, y, z in views
-    ]
     figure.update_scenes(
         aspectmode="data", camera_eye={"x": 0.55, "y": -1.55, "z": 0.53}
     )
     figure.update_layout(
         legend={"orientation": "h", "x": 0, "y": 1.02, "groupclick": "togglegroup"},
-        updatemenus=[
-            {
-                "buttons": buttons,
-                "type": "buttons",
-                "direction": "right",
-                "showactive": False,
-                "x": 1,
-                "xanchor": "right",
-                "y": 1.02,
-                "yanchor": "bottom",
-                "bgcolor": "#233238",
-            }
-        ],
     )
 
 
@@ -295,8 +270,9 @@ def interactive_path(folder, rows, room=None):
         post_script=playback,
         config={"scrollZoom": True, "displaylogo": False},
     )
-    # Send only the coordinates and layout to the viewer, not another copy of Plotly.
-    return json.loads(figure.to_json()) if figure.data else None
+    # Room scans open detail.html directly. Only throws need a plot in the response.
+    if rows and figure.data:
+        return json.loads(figure.to_json())
 
 
 def plot_path(folder, rows, room=None):
@@ -353,7 +329,7 @@ def plot_path(folder, rows, room=None):
 
 def create_scan(calibration, capture):
     """Publish a reusable scan only after capture and both plots succeed."""
-    room, (coverage, filled) = capture_room(calibration, capture)
+    originals = capture_room(calibration, capture)
     folder = (
         calibration.path.parent
         / "scans"
@@ -361,16 +337,71 @@ def create_scan(calibration, capture):
     )
     folder.mkdir(parents=True)
     (folder / "calibration.json").write_text(json.dumps(calibration.report))
+    # Keep the exact stereo inputs so depth changes can be checked offline.
+    np.save(folder / "pairs.npy", originals, allow_pickle=False)
+    return folder, rebuild_scan(folder)
+
+
+def rebuild_scan(folder):
+    """Repeat reconstruction from this scan's original five pairs and calibration."""
+    originals = np.load(folder / "pairs.npy", mmap_mode="r", allow_pickle=False)
+    if originals.shape != (5, 2, HEIGHT, WIDTH, 3) or originals.dtype != np.uint8:
+        raise ValueError("Expected five full-resolution stereo pairs.")
+    room, count, shift, filled_tiles = build_detail(folder, originals)
     plot_path(folder, [], room)
-    plot = interactive_path(folder, [], room)
+    interactive_path(folder, [], room)
     temporary = folder / "pending.npz"
-    np.savez_compressed(temporary, xyz=room[0], rgb=room[1])
-    temporary.replace(folder / "room.npz")
-    summary = (
-        f"5 pairs · {coverage:.1f}% image coverage ({coverage - filled:.1f}% stereo, {filled:.1f}% filled) · "
-        f"{len(room[0]):,} room points · Saved for subsequent throws"
+    np.savez_compressed(
+        temporary, xyz=room[0], rgb=room[1], estimated_xyz=room[2][0],
+        estimated_rgb=room[2][1], row_shift_px=shift,
     )
-    return folder, {"plot": plot, "summary": summary}
+    temporary.replace(folder / "room.npz")
+    tiles = WIDTH * HEIGHT // 16
+    summary = (
+        f"5 pairs · {count:,} stereo detail points · Playback tiles "
+        f"{len(room[0]) / tiles:.1%} stereo, {filled_tiles / tiles:.1%} estimated"
+        " · Saved for subsequent throws"
+    )
+    if shift:
+        summary += f" · Scan-only row correction {shift:+d} px. Check calibration before tracking."
+    return {"summary": summary, "detail": True}
+
+
+def recording_diagnostics(session, rows):
+    """Separate recording shortfalls, timing rejections and tracking failures."""
+    duration = session["duration_s"]
+    target = round(session["fps"] * duration)
+    stats = {}
+    for camera, frames in enumerate(session["cameras"]):
+        exposures = [f["exposure_us"] for f in frames if f.get("exposure_us")]
+        exposure = f"{np.median(exposures):.0f} µs" if exposures else "unavailable"
+        stats[f"Camera {camera}"] = (
+            f"{len(frames)}/{target} frames · {len(frames) / duration:.1f} fps"
+            f" · Median exposure {exposure}"
+        )
+
+    flags = Counter(row[6] for row in rows)
+    # Even a pair with no visible ball passed the timing check.
+    skews = [abs(row[5]) for row in rows if row[5] is not None and row[6] != "skew"]
+    unmatched = sum(
+        count
+        for flag, count in flags.items()
+        if flag.startswith(("missing_", "no_timestamp_"))
+    )
+    stats["Pairing"] = (
+        f"{len(skews) / duration:.1f} pairs/s · {flags['skew']} over {session['limit_us']} µs"
+        f" · {unmatched} unmatched frames"
+    )
+    stats["Accepted skew"] = (
+        f"Median {np.median(skews):.1f} µs · Max {max(skews):.1f} µs"
+        if skews
+        else "No accepted pairs"
+    )
+    stats["3D readings"] = (
+        f"{flags['ok'] / duration:.1f}/s · {flags['ok']} of {len(skews)} pairs"
+        f" · {len(skews) - flags['ok']} without a valid position"
+    )
+    return stats
 
 
 def track(folder):
@@ -431,7 +462,7 @@ def track(folder):
     accepted = len(pairs)
     room = None
     if valid and session.get("scan"):
-        room = load_room(folder / "room.npz")
+        room = load_room(folder / "room.npz", playback=True)
     elif valid:
         try:
             room = scan_room(folder, pairs, calibration)
@@ -456,7 +487,11 @@ def track(folder):
         summary += (
             f" · {source} · {len(room[0]):,} room points · Toggle layers in the legend."
         )
-    return {"summary": summary, "plot": plot}
+    return {
+        "summary": summary,
+        "plot": plot,
+        "diagnostics": recording_diagnostics(session, rows),
+    }
 
 
 if __name__ == "__main__":
