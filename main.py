@@ -328,6 +328,10 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                             feed.change_rate(server.fps)
                         server.pairs.change_rate(server.fps)
                     result = track(folder)
+                    if result["replay"]:
+                        server.replay_folder = folder
+                        result.pop("plot")
+                        result["replay"] = folder.name
                     png = (folder / "path.png").read_bytes()
                     result["png"] = base64.b64encode(png).decode("ascii")
                     return self.send("application/json", json.dumps(result).encode())
@@ -448,6 +452,10 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
             settings = json.dumps(dict(self.server.settings, fps=self.server.fps)).encode()
             page = self.server.page.replace(b"__CONTROLS__", settings)
             return self.send("text/html; charset=utf-8", page)
+        replay = getattr(self.server, "replay_folder", None)
+        if replay and resource in (f"{replay.name}/replay.html", f"{replay.name}/path.html"):
+            return self.send("text/html; charset=utf-8",
+                             (replay / resource.split("/")[1]).read_bytes(), embed=True)
         if resource == "detail.html":
             scan = getattr(self.server, "room_scan", None)
             if not scan or not scan.with_name("detail.html").is_file():
@@ -545,7 +553,10 @@ def receive_frames(ssh_output, pairs=None, snapshots=None):
 def parse_options(argv=None):
     """Read the browser and SSH login options from the command line."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--auto-exposure", action="store_true", help="Automatically adjust exposure and gain at startup")
+    parser.add_argument(
+        "--auto-exposure", action=argparse.BooleanOptionalAction, default=True,
+        help="Automatically adjust exposure and gain at startup (enabled by default)",
+    )
     parser.add_argument("--no-sync", action="store_true", help="Preview independently without pairing")
     parser.add_argument("--fps", type=int, choices=FPS_OPTIONS, default=DEFAULT_FPS, help="Initial rate for both cameras")
     parser.add_argument("--no-browser", action="store_true")

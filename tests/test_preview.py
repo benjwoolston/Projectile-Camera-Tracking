@@ -32,10 +32,11 @@ class PreviewTest(unittest.TestCase):
                 self.assertEqual(controls["SyncMode"], (modes.Server, modes.Client)[index])
                 self.assertEqual(controls["AfMode"], libcamera.controls.AfModeEnum.Manual)
                 self.assertEqual(controls["LensPosition"], cameras.FOCUS[index])
-                self.assertFalse(controls["AeEnable"])
+                self.assertTrue(controls["AeEnable"])
                 self.assertTrue(controls["AwbEnable"])
                 self.assertNotIn("ColourGains", controls)
-                self.assertEqual(controls["ExposureTime"], cameras.EXPOSURE_US)
+                self.assertNotIn("ExposureTime", controls)
+                self.assertNotIn("AnalogueGain", controls)
         script = shlex.split(main.ssh_command(main.parse_options([]))[-1])[-1]
         compile(script, "cameras.py", "exec")
 
@@ -92,8 +93,18 @@ class PreviewTest(unittest.TestCase):
         self.assertNotIn("ColourGains", settings)
         self.assertNotIn("ExposureTime", settings)
         self.assertNotIn("AnalogueGain", settings)
-        options = main.parse_options(["--auto-exposure"])
-        self.assertIn("stream(auto_exposure=True, sync=True, fps=100)", main.ssh_command(options)[-1])
+        for args in ([], ["--auto-exposure"]):
+            options = main.parse_options(args)
+            self.assertIn("stream(auto_exposure=True, sync=True, fps=100)", main.ssh_command(options)[-1])
+
+    def test_manual_exposure_startup(self):
+        """Manual startup still sends the shared shutter and gain to the Pi."""
+        options = main.parse_options(["--no-auto-exposure"])
+        self.assertIn("stream(auto_exposure=False,", main.ssh_command(options)[-1])
+        settings = cameras.camera_controls(0, "manual", auto_exposure=options.auto_exposure)
+        self.assertFalse(settings["AeEnable"])
+        self.assertEqual(settings["ExposureTime"], cameras.EXPOSURE_US)
+        self.assertEqual(settings["AnalogueGain"], cameras.GAIN)
 
     def test_lighting_rates(self):
         """Both cameras and the pairing window follow the selected rate."""

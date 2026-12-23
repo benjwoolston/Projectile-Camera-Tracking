@@ -128,6 +128,7 @@ class ThrowTest(unittest.TestCase):
         ):
             folder = throw.record(snapshots, send, model, 100, 50)
             result = throw.track(folder)
+            self.assertFalse(result["replay"])
             diagnostics = result["diagnostics"]
             self.assertIn("7/500 frames", diagnostics["Camera 0"])
             self.assertIn("1 over 50 µs", diagnostics["Pairing"])
@@ -491,6 +492,19 @@ class ThrowTest(unittest.TestCase):
             ):
                 replay = throw.track(recording)
             self.assertIn("Saved scan", replay["summary"])
+            self.assertTrue(replay["replay"])
+            full = (recording / "replay.html").read_text()
+            self.assertIn("const trajectory = [[0.0, 0, 0, 2]];", full)
+            self.assertIn('id="trail" checked', full)
+            self.assertIn('id="dots"> Measured dots', full)
+            self.assertIn('id="bridge" checked> Fill gaps', full)
+            self.assertIn("const trajectory = null;", viewer)
+            def payload(html, prefix):
+                return html.split(prefix, 1)[1].split("\n", 1)[0]
+
+            for prefix in ("const xyz =", "const rgb =", "const uv =", "photo.src =", "right.src ="):
+                self.assertTrue(payload(full, prefix) == payload(viewer, prefix), prefix)
+            self.assertFalse((folder / "replay.html").exists())
             self.assertEqual(
                 replay["plot"]["data"][1]["x"], list(overview.data[0].x)
             )

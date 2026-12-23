@@ -379,6 +379,8 @@
           <span id="scanStatus">Keep the room empty and the cameras still.</span>
           <button id="record" type="button" disabled>Record throw · __THROW_SECONDS__ s</button>
           <output id="throwResult" role="status">3 s countdown · Full resolution · Saved on this Mac · Try 500–1000 µs exposure in bright light</output>
+          <a id="replayLink" target="_blank" rel="noopener" style="color:#99dfca" hidden>Open replay ↗</a>
+          <a id="graphLink" target="_blank" rel="noopener" style="color:#99dfca" hidden>Open graph ↗</a>
           <button id="switchPlot" type="button" hidden>Show PNG</button>
         </div>
         <dl id="diagnostics" aria-label="Recording diagnostics" hidden></dl>
@@ -546,6 +548,8 @@
     const roomDetail = document.getElementById("roomDetail");
     const throwPlot = document.getElementById("throwPlot");
     const throwPng = document.getElementById("throwPng");
+    const replayLink = document.getElementById("replayLink");
+    const graphLink = document.getElementById("graphLink");
     const switchPlot = document.getElementById("switchPlot");
     const depth = document.getElementById("depth");
     const resume = document.getElementById("resume");
@@ -616,6 +620,11 @@
     /** Swap views without discarding the current rotation. */
     switchPlot.onclick = () => {
       throwPng.hidden = !throwPng.hidden;
+      if (!replayLink.hidden) {
+        roomDetail.hidden = !throwPng.hidden;
+        switchPlot.textContent = roomDetail.hidden ? "Show replay" : "Show PNG";
+        return;
+      }
       throwPlot.hidden = !throwPng.hidden;
       switchPlot.textContent = throwPlot.hidden ? "Show 3D" : "Show PNG";
       if (!throwPlot.hidden) Plotly.Plots.resize(throwPlot);
@@ -638,6 +647,14 @@
       }
       diagnostics.hidden = !reply.diagnostics;
       throwPng.src = "data:image/png;base64," + reply.png;
+      if (reply.replay) {
+        replayLink.href = reply.replay + "/replay.html";
+        graphLink.href = reply.replay + "/path.html";
+        roomDetail.src = replayLink.href;
+        roomDetail.hidden = replayLink.hidden = graphLink.hidden = switchPlot.hidden = false;
+        switchPlot.textContent = "Show PNG";
+        return;
+      }
       throwPng.hidden = false;
       if (!reply.plot) return;
       if (!window.Plotly) return showStaticPlot();
@@ -662,7 +679,7 @@
     async function captureScene(action) {
       paused = true;
       controls.disabled = threshold.disabled = rectify.disabled = calibrate.disabled = true;
-      roomDetail.hidden = true;
+      replayLink.hidden = graphLink.hidden = roomDetail.hidden = true;
       roomDetail.removeAttribute("src");
       throwPlot.stopPlayback?.();
       if (throwPlot.data) Plotly.purge(throwPlot);

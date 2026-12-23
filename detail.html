@@ -26,6 +26,10 @@
   #plot { position:relative; min-width:0; min-height:0; grid-row:1 }
   .inspecting #plot { grid-column:2 }
   #scene { display:block; height:100%; cursor:grab }
+  #flight { position:absolute; inset:0; height:100%; background:transparent; pointer-events:none }
+  #transport:not([hidden]) { display:flex; align-items:center; gap:10px; flex:1; flex-wrap:wrap }
+  #scrub { flex:1; min-width:100px; accent-color:#ff9947 }
+  #clock { margin:0; font-variant-numeric:tabular-nums }
   #scene:active { cursor:grabbing }
   #hover { position:absolute; bottom:0; left:12px; background:#101416db; pointer-events:none }
   @media(max-width:750px){
@@ -59,10 +63,19 @@
 </aside>
 <div id="plot">
   <canvas id="scene"></canvas>
+  <canvas id="flight" hidden></canvas>
   <p id="notice"></p>
   <output id="hover"></output>
 </div>
 <footer>
+  <div id="transport" hidden>
+    <button id="play">▶ Play</button>
+    <input type="range" id="scrub" min="0" step="1" value="0" aria-label="Throw sample">
+    <output id="clock"></output>
+    <label><input type="checkbox" id="trail" checked> Trajectory</label>
+    <label title="Light blue segments estimate short gaps between readings"><input type="checkbox" id="bridge" checked> Fill gaps</label>
+    <label><input type="checkbox" id="dots"> Measured dots</label>
+  </div>
   <span id="hint">Drag to rotate · Shift-drag to pan · Scroll to zoom</span>
   <button id="inspect" aria-pressed="false">Inspect</button>
 </footer>
@@ -202,8 +215,7 @@
     // Reproject actual XYZ with the same rectification as the two photos.
     // The offset applies only to camera 1's original image rows.
     let u, v, d;
-    function project(j) {
-      const x=xyz[j], y=xyz[j+1], z=xyz[j+2];
+    function project(x,y,z) {
       if (perspective) {
         d=r[6]*x+r[7]*y+r[8]*z;
         u=ox+scale*(principalX+focal*(r[0]*x+r[1]*y+r[2]*z-camera*baseline)/d);
@@ -221,7 +233,7 @@
     for (let n=0; n<count; n++) {
       const i=selected[n], j=3*i;
       if (!shell.checked && i>=selected.length-inferred) break;
-      project(j);
+      project(xyz[j],xyz[j+1],xyz[j+2]);
       const radius=i<measured || (perspective && scale<0.75) ? 1 : 2;
       if (u<0 || v<0 || u>=w || v>=h) continue;
       for (let row=Math.max(0,v-radius); row<=Math.min(h-1,v+radius); row++) {
@@ -248,20 +260,160 @@
     view.lineWidth=2;
     view.beginPath();
     for (const i of picked) {
-      project(3*i);
+      project(xyz[3*i],xyz[3*i+1],xyz[3*i+2]);
       view.lineTo(u,v);
       view.fillRect(u-4,v-4,8,8);
     }
     view.stroke();
+    if (trajectory) {
+      // Project once per camera change. Playback only repaints the overlay.
+      projected = trajectory.map(([time,x,y,z]) => {
+        if (x===null) return null;
+        project(x,y,z);
+        return perspective && d<=0 ? null : [u,v];
+      });
+      drawFlight();
+    }
+  }
+
+  const trajectory = __TRAJECTORY__;
+  const flight = document.querySelector("#flight");
+  const ink = flight.getContext("2d");
+  const play = document.querySelector("#play");
+  const scrub = document.querySelector("#scrub");
+  const clock = document.querySelector("#clock");
+  const trail = document.querySelector("#trail");
+  const dots = document.querySelector("#dots");
+  const bridge = document.querySelector("#bridge");
+  const gaps = [];
+
+  // Use only measured endpoints. Never add samples to the timeline or the dots.
+  if (trajectory) {
+    let previous = -1;
+    trajectory.forEach(([time,x,y,z], i) => {
+      if (x===null) return;
+      if (previous>=0 && i>previous+1) {
+        const [start,a,b,c] = trajectory[previous];
+        const dt = time-start;
+        if (dt>0 && dt<=0.120 && Math.hypot(x-a,y-b,z-c)<=8*dt) {
+          gaps.push([previous,i]);
+        }
+      }
+      previous=i;
+    });
+  }
+  let projected = [], animation = null;
+
+  function drawFlight() {
+    const index = Number(scrub.value);
+    const [time,x,y,z] = trajectory[index];
+    clock.textContent = time===null ? "Gap" : time.toFixed(3)+" s"+(x===null ? " · Gap" : "");
+    clock.title = x===null ? "No measurement" : "XYZ (m) "+[x,y,z].map(n=>n.toFixed(3)).join(", ");
+    ink.clearRect(0,0,flight.width,flight.height);
+    ink.lineJoin=ink.lineCap="round";
+    if (trail.checked) {
+      if (bridge.checked && gaps.length) {
+        ink.beginPath();
+        for (const [a,b] of gaps) {
+          if (!projected[a] || !projected[b]) continue;
+          ink.moveTo(...projected[a]);
+          ink.lineTo(...projected[b]);
+        }
+        ink.strokeStyle="#081518bb";
+        ink.lineWidth=6;
+        ink.stroke();
+        ink.strokeStyle="#83caff";
+        ink.lineWidth=3;
+        ink.stroke();
+      }
+      ink.beginPath();
+      let connected=false;
+      for (const point of projected) {
+        if (!point) { connected=false; continue; }
+        if (connected) ink.lineTo(...point);
+        else { ink.moveTo(...point); ink.lineTo(point[0]+0.1,point[1]); }
+        connected=true;
+      }
+      ink.strokeStyle="#081518bb";
+      ink.lineWidth=6;
+      ink.stroke();
+      ink.strokeStyle="#71ffdb";
+      ink.lineWidth=3;
+      ink.stroke();
+    }
+    if (dots.checked) {
+      ink.beginPath();
+      for (const point of projected) {
+        if (!point) continue;
+        const [x,y] = point;
+        ink.moveTo(x+3.5,y);
+        ink.arc(x,y,3.5,0,2*Math.PI);
+      }
+      ink.fillStyle="#ffda79";
+      ink.fill();
+      ink.strokeStyle="#172126";
+      ink.lineWidth=1.5;
+      ink.stroke();
+    }
+    if (!projected[index]) return;
+    ink.beginPath();
+    ink.arc(...projected[index],9,0,2*Math.PI);
+    ink.fillStyle="#ff801b";
+    ink.fill();
+    ink.strokeStyle="white";
+    ink.lineWidth=2;
+    ink.stroke();
+  }
+
+  function pause() {
+    cancelAnimationFrame(animation);
+    animation=null;
+    play.textContent="▶ Play";
+  }
+
+  if (trajectory) {
+    document.title="Throw replay";
+    document.querySelector("#transport").hidden=flight.hidden=false;
+    document.querySelector("#hint").hidden=true;
+    const first=trajectory.findIndex(row=>row[1]!==null);
+    scrub.max=trajectory.length-1;
+    scrub.value=first;
+    play.disabled=trajectory.length<2;
+    scrub.oninput=() => { pause(); drawFlight(); };
+    trail.onchange=() => { bridge.disabled=!trail.checked; drawFlight(); };
+    bridge.onchange=dots.onchange=drawFlight;
+    play.onclick=() => {
+      if (animation!==null) return pause();
+      let i=Number(scrub.value);
+      if (i===trajectory.length-1 || trajectory[i][0]===null) i=first;
+      const start=performance.now(), offset=trajectory[i][0];
+      play.textContent="Ⅱ Pause";
+      function advance(now) {
+        const time=offset+(now-start)/1000;
+        // Untimed breaks hide the marker until the next measured timestamp.
+        while (i+1<trajectory.length && (trajectory[i+1][0]===null || trajectory[i+1][0]<=time)) i++;
+        scrub.value=i;
+        drawFlight();
+        if (i===trajectory.length-1) pause();
+        else animation=requestAnimationFrame(advance);
+      }
+      animation=requestAnimationFrame(advance);
+    };
   }
 
   /** Limit pixel storage even on large Retina displays. */
   new ResizeObserver(() => {
     const w=scene.clientWidth, h=scene.clientHeight;
+    if (!w || !h) return;
     const ratio=Math.min(1.5,1500/w,1000/h);
     scene.width=Math.round(w*ratio);
     scene.height=Math.round(h*ratio);
-    redraw();
+    if (trajectory) {
+      flight.width=scene.width;
+      flight.height=scene.height;
+    }
+    // Resizing clears both buffers. Paint before the browser presents them.
+    draw();
   }).observe(scene);
 
   /** Look up the point that actually won the depth test. */

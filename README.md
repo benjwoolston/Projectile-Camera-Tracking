@@ -64,7 +64,7 @@ I changed the default from 110 to **100 fps** for synchronised capture. A floodl
 
 [main.py](main.py) keeps the latest image from each camera and serves [index.html](index.html) on the Mac. The page displays both feeds side by side, along with the sensor and received frame rates, data throughput and estimated skipped frames. Matching frame rates alone don’t establish that the cameras captured the same moment.
 
-The viewer has shared exposure and gain controls. In automatic mode, each camera adjusts to the light independently. In manual mode, both receive the same settings. Focus stays fixed, and white balance is automatic by default.
+I start with **Auto exposure** enabled by default so each camera adjusts to the light independently. I can uncheck it in the viewer or start with `--no-auto-exposure` to use shared manual exposure and gain. Focus stays fixed, and white balance is automatic by default.
 
 ### How I match frames by capture time
 
@@ -126,9 +126,13 @@ X points right, Y down and Z forward. The optional known depth is measured along
 
 The Mac saves the images, frame metadata and a copy of the calibration in `throws/<throw_id>/`. Git ignores these folders. [throw.py](throw.py) pairs the original images by sensor timestamp using the selected threshold, finds the ball in each image and triangulates its centre. After each throw I compare each camera’s saved frame count with its target, then check how many pairs passed the timing limit and produced valid 3D positions. Rates cover the entire five-second recording, including time before release and after landing. The diagnostics also show median exposure and the median and maximum absolute timestamp difference of accepted pairs.
 
-`track.csv` covers the whole recording, including any time the ball is held still. Each pair uses the midpoint of its sensor timestamps. The file includes elapsed seconds, XYZ in metres relative to camera 0, signed skew in microseconds and a quality flag. Missing frames, timing failures and unreliable detections leave gaps. The interactive graph in the viewer and `path.html` supports dragging to rotate, scrolling to zoom and hovering over a point to see its time and position. The toolbar allows panning and resetting the view. The HTML works offline and `path.png` keeps a static copy. Both plots use colour for time and put −Y on the vertical axis so the ball rises on screen as it rises in the room.
+`track.csv` covers the whole recording, including any time the ball is held still. Each pair uses the midpoint of its sensor timestamps. The file includes elapsed seconds, XYZ in metres relative to camera 0, signed skew in microseconds and a quality flag. Missing frames, timing failures and unreliable detections leave gaps.
 
-I use **▶ Play** beside the measured-time slider to replay the throw once from the start using the recorded timestamps. Dragging the slider stops playback. The slider moves the orange marker between measured positions, skipping gaps. Its label shows the elapsed time for each sample. The room is for visual context only and does not change the ball coordinates or establish that a collision occurred.
+When I have a matching full scan and valid ball readings, **Record throw** opens the full-resolution room automatically. **Open replay** opens the same view in its own tab. I can also open `replay.html` offline. I use **Play**, pause or drag the slider to inspect a measured position. Playback follows the recorded timestamps and hides the orange marker during gaps. **Fill gaps** draws straight light blue estimates between measured positions up to 120 ms apart when the implied speed is at most 8 m/s. I can turn it off to see the original breaks. These estimates never enter the CSV. I can switch **Trajectory** and **Measured dots** on independently. Each gold dot marks one valid 3D reading. Zooming in helps separate overlapping readings.
+
+I draw the path over the room so it stays visible through walls and furniture as I rotate the view. The marker shows the centre of the ball. Its screen size is fixed. The room does not change the ball coordinates or establish that a collision occurred.
+
+**Open graph** keeps the compact Plotly graph with time colouring, layer controls and coordinate hover. I save it as `path.html` alongside the static `path.png`. I use the compact graph as the main view when a full scan is unavailable.
 
 ## How I reconstruct the room
 
@@ -152,7 +156,7 @@ Where a broad rectangular face has a measured side, I use the side to estimate i
 
 ### Keeping the same geometry for playback
 
-I save the five original BGR pairs in `pairs.npy` and the full point cloud in `detail.npz`. The arrays for direct matches and estimates are separate. The last `inferred_count` estimates describe hidden furniture faces. The compact `room.npz` keeps one point per occupied 4 × 4 full-resolution tile, preferring stereo. I sample hidden faces separately in 16 mm cubes because they share image pixels with the front. I report stereo and estimated tile coverage separately. Grid spacing controls display density. It cannot establish accuracy.
+I save the five original BGR pairs in `pairs.npy` and the full point cloud and both reference photos in `detail.npz`. The arrays for direct matches and estimates are separate. The last `inferred_count` estimates describe hidden furniture faces. The compact `room.npz` keeps one point per occupied 4 × 4 full-resolution tile, preferring stereo. I sample hidden faces separately in 16 mm cubes because they share image pixels with the front. I report stereo and estimated tile coverage separately. Grid spacing controls display density. It cannot establish accuracy.
 
 The latest successful scan for the same calibration is reused after restart. Scans live in `calibration_data/<session>/scans/` with an interactive graph, PNG, calibration and point cloud. Each throw gets a copy of its scan. Moving the rig or rearranging the room calls for a new scan. Changing the cameras’ relative positions or focus also requires recalibration.
 

@@ -641,11 +641,12 @@ def furniture_shells(xyz, rgb, pixels, shape, calibration, planes):
 
 def save_detail(
     folder, xyz, rgb, pixels, photo, label, calibration, *,
-    estimates, right, shift, inferred,
+    estimates, right, shift, inferred, trajectory=None,
 ):
     """Embed calibrated coordinates, image locations and colours in an offline viewer."""
-    size = photo.shape[1::-1]
+    size = (WIDTH, HEIGHT)
     template = Path(__file__).with_name("detail.html").read_text()
+    template = template.replace("__TRAJECTORY__", json.dumps(trajectory, allow_nan=False))
     template = template.replace("__MEASURED__", str(len(xyz)))
     extra, colours, locations = estimates
     xyz = np.vstack((xyz, extra))
@@ -660,8 +661,8 @@ def save_detail(
     )
     template = template.replace("__PROJECTION__", json.dumps(projection))
     for token, array in [
-        ("PHOTO", cv2.imencode(".jpg", photo)[1]),
-        ("RIGHT", cv2.imencode(".jpg", right)[1]),
+        ("PHOTO", photo),
+        ("RIGHT", right),
         ("XYZ", xyz.astype("<f4")),
         ("RGB", rgb.astype("u1")),
         ("UV", pixels.astype("<u2")),
@@ -669,7 +670,37 @@ def save_detail(
         raw = np.ascontiguousarray(array).tobytes()
         template = template.replace(f"__{token}__", base64.b64encode(raw).decode())
     template = template.replace("__SIZE__", str(list(size))).replace("__LABEL__", label)
-    (folder / "detail.html").write_text(template)
+    name = "detail.html" if trajectory is None else "replay.html"
+    (folder / name).write_text(template)
+
+
+def reference_photos(rectified):
+    """Use the same median reference images for scans and recorded throws."""
+    return [np.median(images, axis=0).astype(np.uint8) for images in zip(*rectified)]
+
+
+def rectified_pairs(pairs, cal):
+    """Rectify all five original stereo pairs at sensor resolution."""
+    return [
+        [cv2.remap(image, *maps, cv2.INTER_LINEAR) for image, maps in zip(pair, cal.maps)]
+        for pair in pairs
+    ]
+
+
+def save_replay(folder, rows):
+    """Keep missing measurements as breaks and use the original camera 0 axes."""
+    track = [row[1:5] for row in rows]
+    cal = RectifiedPreview(folder / "calibration.json", size=(WIDTH, HEIGHT))
+    with np.load(folder / "detail.npz", allow_pickle=False) as data:
+        xyz = data["xyz"]
+        save_detail(
+            folder, xyz, data["rgb"], data["uv"], data["photo"],
+            f"{len(xyz):,} stereo points · Measured throw", cal,
+            estimates=(data["estimated_xyz"], data["estimated_rgb"], data["estimated_uv"]),
+            right=data["right"], shift=int(data["row_shift_px"]),
+            inferred=int(data["inferred_count"]), trajectory=track,
+        )
+    return len(xyz)
 
 
 def playback_sample(xyz, rgb, pixels, estimates):
@@ -685,11 +716,8 @@ def playback_sample(xyz, rgb, pixels, estimates):
 def build_detail(folder, pairs):
     """Fit the scan once and use the same coordinates throughout playback."""
     cal = RectifiedPreview(folder / "calibration.json", size=(WIDTH, HEIGHT))
-    rectified = [
-        [cv2.remap(image, *maps, cv2.INTER_LINEAR) for image, maps in zip(pair, cal.maps)]
-        for pair in pairs
-    ]
-    photo, right = [np.median(images, axis=0).astype(np.uint8) for images in zip(*rectified)]
+    rectified = rectified_pairs(pairs, cal)
+    photo, right = reference_photos(rectified)
     shift = row_shift((photo, right), cal.disparity_to_3d[3, 2])
     xyz, pixels = measured_points(rectified, cal, shift)
     rgb = photo[pixels[:, 1], pixels[:, 0], ::-1]
@@ -724,6 +752,7 @@ def build_detail(folder, pairs):
         label += f" · Camera 1 row offset {shift:+d} px applied to scan only. Check calibration."
     if inferred:
         label += " Hidden furniture faces are inferred."
+    photo, right = [cv2.imencode(".jpg", im)[1] for im in (photo, right)]
     save_detail(
         folder, xyz, rgb, pixels, photo, label, cal,
         estimates=estimates, right=right, shift=shift, inferred=inferred,
@@ -732,5 +761,6 @@ def build_detail(folder, pairs):
         folder / "detail.npz", xyz=xyz, rgb=rgb, uv=pixels,
         estimated_xyz=estimates[0], estimated_rgb=estimates[1],
         estimated_uv=estimates[2], row_shift_px=shift, inferred_count=inferred,
+        photo=photo, right=right,
     )
     return room, len(xyz), shift, filled_tiles

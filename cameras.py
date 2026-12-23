@@ -1,4 +1,4 @@
-"""Capture two manual camera feeds on the Pi and send them over SSH."""
+"""Capture two fixed-focus camera feeds on the Pi and send them over SSH."""
 
 import json
 import os
@@ -55,7 +55,7 @@ def exposure_controls(auto, exposure, gain):
     return {"AeEnable": False, "ExposureTime": exposure, "AnalogueGain": float(gain)}
 
 
-def camera_controls(camera_id, manual_focus, auto_exposure=False, fps=DEFAULT_FPS):
+def camera_controls(camera_id, manual_focus, auto_exposure=True, fps=DEFAULT_FPS):
     """Set white balance independently of exposure and keep focus fixed."""
     settings = {
         **rate_controls(fps),
@@ -69,7 +69,7 @@ def camera_controls(camera_id, manual_focus, auto_exposure=False, fps=DEFAULT_FP
     return settings
 
 
-def configure(camera, camera_id, auto_exposure=False, sync=True, fps=DEFAULT_FPS):
+def configure(camera, camera_id, auto_exposure=True, sync=True, fps=DEFAULT_FPS):
     """Rotate the upside-down mounts and select the same sensor crop on both cameras."""
     from libcamera import Transform, controls
 
@@ -287,7 +287,7 @@ def check_sync_network():
         ) from error
 
 
-def stream(auto_exposure=False, sync=True, fps=DEFAULT_FPS):
+def stream(auto_exposure=True, sync=True, fps=DEFAULT_FPS):
     """Run one preview worker per camera and close both cameras when SSH disconnects."""
     from picamera2 import Picamera2
 

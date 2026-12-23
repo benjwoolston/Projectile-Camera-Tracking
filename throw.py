@@ -15,10 +15,33 @@ import numpy as np
 from ball import find_ball, triangulate
 from calibration import RectifiedPreview
 from cameras import HEIGHT, THROW_END, THROW_SECONDS, WIDTH
-from detail import build_detail
+from detail import build_detail, rectified_pairs, reference_photos, save_replay
 from room import boundary, capture_room, complete_room, load_room, scan_room
 
 ROOT = Path(__file__).resolve().parent / "throws"
+
+
+def freeze_detail(scan, folder):
+    """Freeze the matching scan after capture, without delaying the throw trigger."""
+    source = scan.with_name("detail.npz")
+    if not source.is_file():
+        return
+    target = folder / "detail.npz"
+    with np.load(source, allow_pickle=False) as data:
+        if "photo" in data and "right" in data:
+            shutil.copyfile(source, target)
+            return
+        # Earlier scans saved the five original pairs separately from the cloud.
+        pairs = scan.with_name("pairs.npy")
+        if not pairs.is_file():
+            return
+        cal = RectifiedPreview(folder / "calibration.json", size=(WIDTH, HEIGHT))
+        images = rectified_pairs(np.load(pairs, mmap_mode="r"), cal)
+        photo, right = reference_photos(images)
+        np.savez_compressed(
+            target, **data, photo=cv2.imencode(".jpg", photo)[1],
+            right=cv2.imencode(".jpg", right)[1],
+        )
 
 
 def record(snapshots, send, calibration, fps, limit_us, scan=None):
@@ -57,6 +80,8 @@ def record(snapshots, send, calibration, fps, limit_us, scan=None):
         "scan": scan.parent.name if scan is not None else None,
     }
     (folder / "frames.json").write_text(json.dumps(session, indent=2))
+    if scan is not None:
+        freeze_detail(scan, folder)
     return folder
 
 
@@ -476,10 +501,14 @@ def track(folder):
         f"Frames {counts[0]} / {counts[1]} · {accepted} matched "
         f"({accepted / session['duration_s']:.1f} pairs/s) · {valid} 3D points · throws/{folder.name}"
     )
+    detail_count = 0
     if not accepted:
         summary += " · No synchronised pairs. Check the timing and sync status."
     elif not valid:
         summary += " · No reliable 3D detections. Check lighting and ball visibility in both views."
+    elif session.get("scan") and (folder / "detail.npz").is_file():
+        detail_count = save_replay(folder, rows)
+        summary += f" · Saved scan · {detail_count:,} full-resolution stereo points"
     elif room is None:
         summary += " · Too little stereo detail for a room scan."
     else:
@@ -488,6 +517,7 @@ def track(folder):
             f" · {source} · {len(room[0]):,} room points · Toggle layers in the legend."
         )
     return {
+        "replay": bool(detail_count),
         "summary": summary,
         "plot": plot,
         "diagnostics": recording_diagnostics(session, rows),
