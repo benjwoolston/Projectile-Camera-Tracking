@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Saved throws · Stereo ball tracking</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#0b1012;color:#edf6f5;font:15px/1.5 system-ui}
+main{max-width:1800px;margin:auto;padding:clamp(12px,2.3vw,36px)}
+header,.bar,.tabs,.speed{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{margin-bottom:20px;justify-content:space-between}
+.brand{color:#95e4cd;font-size:12px;font-weight:650;letter-spacing:.13em;text-transform:uppercase}
+h1,h2,p{margin:0}
+h1{font-size:clamp(26px,3vw,36px);letter-spacing:-.045em}
+h2{font-size:20px;letter-spacing:-.025em}
+p,small{color:#adc0c1}
+.layout{display:grid;grid-template-columns:210px minmax(0,1fr);gap:22px}
+nav{display:flex;flex-direction:column;gap:8px}
+button,a,select{border:1px solid #39494c;background:#192326;color:inherit;font:inherit;font-size:14px;border-radius:8px;padding:8px 12px;cursor:pointer;text-decoration:none}
+button:hover,a:hover{border-color:#97e6cd}
+:focus-visible{outline:3px solid #ffbb68;outline-offset:2px}
+button[aria-pressed=true]{background:#9fe7d0;color:#10211d;border-color:transparent}
+nav button{text-align:left;font-size:16px;font-weight:650;padding:14px}
+small{display:block;font-size:13px;font-weight:400;margin-top:4px}
+nav [aria-pressed=true] small{color:#244d43}
+.bar{margin-bottom:12px;justify-content:space-between}
+.tabs{gap:6px}
+#stage{height:clamp(490px,calc(100dvh - 235px),980px);border:1px solid #304045;border-radius:12px;background:#080c0d;overflow:hidden}
+iframe,video{display:block;border:0;width:100%;height:100%;object-fit:contain}
+.speed{margin-top:10px}
+#hint{font-size:13px;margin-top:10px}
+@media(max-width:850px){
+.layout{grid-template-columns:minmax(0,1fr);gap:14px}
+nav{flex-direction:row;overflow:auto;padding:3px}
+nav button{min-width:145px;padding:10px}
+#stage{height:65dvh;min-height:430px}
+#stage:has(video:not([hidden])){height:auto;min-height:0;aspect-ratio:16/9}
+.tabs button,.tabs a{font-size:13px;padding:7px 9px}
+}
+</style>
+<main>
+<header>
+  <div>
+    <div class="brand">Stereo ball tracking</div>
+    <h1>Saved throws</h1>
+  </div>
+  <p>Explore the measured flight of an orange table tennis ball from two camera views.</p>
+</header>
+<div class="layout">
+<nav aria-label="Recorded tests"></nav>
+<section>
+  <div class="bar">
+    <h2 id="title" aria-live="polite"></h2>
+    <div class="tabs">
+      <button>3D replay</button><button>Camera 0</button><button>Camera 1</button>
+      <a target="_blank" rel="noopener">Open replay ↗</a>
+    </div>
+  </div>
+  <div id="stage">
+    <iframe hidden title="Interactive 3D throw replay"></iframe>
+    <video hidden controls muted playsinline preload="metadata"></video>
+  </div>
+  <label class="speed" hidden>Video speed
+    <select><option value="1">Normal</option><option value=".5">Half speed</option><option value=".25">Quarter speed</option><option value=".1">Tenth speed</option></select>
+  </label>
+  <p id="hint"></p>
+</section>
+</div>
+</main>
+<script>
+const throws=[{"id": "throw-1", "number": 1, "fps": 100, "duration": 5, "count": 416}, {"id": "throw-2", "number": 2, "fps": 100, "duration": 5, "count": 475}, {"id": "throw-3", "number": 3, "fps": 100, "duration": 5, "count": 446}, {"id": "throw-4", "number": 4, "fps": 100, "duration": 5, "count": 462}, {"id": "throw-5", "number": 5, "fps": 100, "duration": 5, "count": 460}];
+const $=s=>document.querySelector(s);
+const views=[...document.querySelectorAll(".tabs button")];
+const video=$("video"), frame=$("iframe"), speed=$("select");
+let current, mode=0, position=0;
+function display(item,next){
+  const resume=item===current && mode && next && !video.paused;
+  if(item!==current) position=0;
+  else if(mode && video.readyState) position=video.currentTime;
+  video.pause();
+  current=item;
+  mode=next;
+  $("h2").textContent="Test "+item.number+" · "+item.fps+" fps";
+  $("a").href=item.id+".html";
+  document.querySelectorAll("nav button").forEach((b,i)=>b.setAttribute("aria-pressed",throws[i]===item));
+  views.forEach((b,i)=>b.setAttribute("aria-pressed",i===mode));
+  frame.hidden=mode!==0;
+  video.hidden=$(".speed").hidden=mode===0;
+  if(!mode){
+    video.onloadedmetadata=null;
+    video.removeAttribute("src");
+    video.load();
+    frame.src=item.id+".html";
+    $("#hint").textContent="Drag to rotate · Shift-drag to pan · Scroll to zoom · Gold dots show measurements. Light blue segments estimate gaps.";
+  }else{
+    frame.removeAttribute("src");
+    $("#hint").textContent="Switch cameras at the same point in the throw. Slow the video to inspect a bounce.";
+    video.onloadedmetadata=()=>{
+      video.currentTime=position;
+      video.playbackRate=Number(speed.value);
+      if(resume)video.play().catch(()=>{});
+    };
+    video.src=item.id+"-cam"+(mode-1)+".mp4";
+  }
+}
+video.onerror=()=>{if(mode)$("#hint").textContent="Video unavailable. Try another camera or the 3D replay."};
+speed.onchange=()=>video.playbackRate=Number(speed.value);
+views.forEach((b,i)=>b.onclick=()=>{if(mode!==i)display(current,i)});
+for(const item of throws){
+  const button=document.createElement("button"), info=document.createElement("small");
+  button.textContent="Test "+item.number;
+  info.textContent=item.duration+" s · "+item.count+" positions";
+  button.append(info);
+  button.onclick=()=>{if(item!==current)display(item,mode)};
+  $("nav").append(button);
+}
+display(throws[0],0);
+</script>
+</html>
