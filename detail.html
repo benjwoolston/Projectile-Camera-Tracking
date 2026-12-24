@@ -26,7 +26,6 @@
   #plot { position:relative; min-width:0; min-height:0; grid-row:1 }
   .inspecting #plot { grid-column:2 }
   #scene { display:block; height:100%; cursor:grab }
-  #flight { position:absolute; inset:0; height:100%; background:transparent; pointer-events:none }
   #transport:not([hidden]) { display:flex; align-items:center; gap:10px; flex:1; flex-wrap:wrap }
   #scrub { flex:1; min-width:100px; accent-color:#ff9947 }
   #clock { margin:0; font-variant-numeric:tabular-nums }
@@ -65,7 +64,6 @@
 </aside>
 <div id="plot">
   <canvas id="scene"></canvas>
-  <canvas id="flight" hidden></canvas>
   <p id="notice"></p>
   <output id="hover"></output>
 </div>
@@ -132,7 +130,12 @@
   document.querySelector("#furniture").hidden = !inferred;
   // Keep the original point indices so clicks use the exact stereo coordinates.
   const scene = document.querySelector("#scene");
-  const view = scene.getContext("2d", {alpha:false});
+  // Keep a clean room image for playback and present a single opaque canvas.
+  const roomCanvas = document.createElement("canvas");
+  const options = {alpha:false, willReadFrequently:true};
+  const view = roomCanvas.getContext("2d", options);
+  const ink = scene.getContext("2d", options);
+  const background = new Uint32Array(new Uint8Array([8,12,13,255]).buffer)[0];
   const hover = document.querySelector("#hover");
   const selected = new Uint32Array(xyz.length / 3);
   let total, stereo, centre, bounds, yaw, pitch, zoom, panX, panY;
@@ -213,6 +216,8 @@
     const w=scene.width, h=scene.height;
     if (!w || !h) return;
     if (!frame || frame.width!==w || frame.height!==h) {
+      roomCanvas.width=w;
+      roomCanvas.height=h;
       frame = view.createImageData(w,h);
       depth = new Float32Array(w*h);
       ids = new Int32Array(w*h);
@@ -220,7 +225,7 @@
     depth.fill(Infinity);
     ids.fill(-1);
     const pixels = frame.data;
-    pixels.fill(0);
+    new Uint32Array(pixels.buffer).fill(background);
     const [cx,cy,cz] = centre;
     const c=Math.cos(yaw), s=Math.sin(yaw), cp=Math.cos(pitch), sp=Math.sin(pitch);
     const perspective=camera!==null;
@@ -261,7 +266,6 @@
           pixels[4*p]=rgb[j];
           pixels[4*p+1]=rgb[j+1];
           pixels[4*p+2]=rgb[j+2];
-          pixels[4*p+3]=255;
         }
       }
     }
@@ -282,19 +286,25 @@
     }
     view.stroke();
     if (trajectory) {
-      // Project once per camera change. Playback only repaints the overlay.
+      // Reuse the projected points while the camera stays still.
       projected = trajectory.map(([time,x,y,z]) => {
         if (x===null) return null;
         project(x,y,z);
         return perspective && d<=0 ? null : [u,v];
       });
       drawFlight();
+    } else {
+      restoreRoom();
     }
   }
 
+  function restoreRoom() {
+    ink.globalCompositeOperation="copy";
+    ink.drawImage(roomCanvas,0,0);
+    ink.globalCompositeOperation="source-over";
+  }
+
   const trajectory = __TRAJECTORY__;
-  const flight = document.querySelector("#flight");
-  const ink = flight.getContext("2d");
   const play = document.querySelector("#play");
   const scrub = document.querySelector("#scrub");
   const clock = document.querySelector("#clock");
@@ -325,7 +335,7 @@
     const [time,x,y,z] = trajectory[index];
     clock.textContent = time===null ? "Gap" : time.toFixed(3)+" s"+(x===null ? " · Gap" : "");
     clock.title = x===null ? "No measurement" : "XYZ (m) "+[x,y,z].map(n=>n.toFixed(3)).join(", ");
-    ink.clearRect(0,0,flight.width,flight.height);
+    restoreRoom();
     ink.lineJoin=ink.lineCap="round";
     if (trail.checked) {
       if (bridge.checked && gaps.length) {
@@ -389,7 +399,7 @@
 
   if (trajectory) {
     document.title="Throw replay";
-    document.querySelector("#transport").hidden=flight.hidden=false;
+    document.querySelector("#transport").hidden=false;
     document.querySelector("#hint").hidden=true;
     const first=trajectory.findIndex(row=>row[1]!==null);
     scrub.max=trajectory.length-1;
@@ -424,11 +434,6 @@
     const ratio=Math.min(1.5,1500/w,1000/h);
     scene.width=Math.round(w*ratio);
     scene.height=Math.round(h*ratio);
-    if (trajectory) {
-      flight.width=scene.width;
-      flight.height=scene.height;
-    }
-    // Resizing clears both buffers. Paint before the browser presents them.
     draw();
   }).observe(scene);
 
