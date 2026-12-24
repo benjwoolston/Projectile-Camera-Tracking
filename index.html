@@ -83,7 +83,8 @@ function display(item,next){
   current=item;
   mode=next;
   $("h2").textContent="Test "+item.number+" · "+item.fps+" fps";
-  $("a").href=item.id+".html";
+  const replayUrl=item.id+".html?v=2";
+  $("a").href=replayUrl;
   document.querySelectorAll("nav button").forEach((b,i)=>b.setAttribute("aria-pressed",throws[i]===item));
   views.forEach((b,i)=>b.setAttribute("aria-pressed",i===mode));
   frame.hidden=mode!==0;
@@ -92,7 +93,7 @@ function display(item,next){
     video.onloadedmetadata=null;
     video.removeAttribute("src");
     video.load();
-    frame.src=item.id+".html";
+    frame.src=replayUrl;
     $("#hint").textContent="Drag to rotate · Shift-drag to pan · Scroll to zoom · Gold dots show measurements. Light blue segments estimate gaps.";
   }else{
     frame.removeAttribute("src");
